@@ -317,7 +317,7 @@ func TestFirstEncryptionKey(t *testing.T) {
 		pubKey := common.FromHex("0x0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
 		rawdb.WriteEncryptionKey(db, types.EncryptionKey{KeyId: 0, MsgIndex: firstIndex, Key: pubKey})
 		if firstIndex > 0 {
-			boundary, err := findNextKeyRotationBoundary(db, firstIndex-1)
+			boundary, err := rawdb.NextEncryptionKeyBoundary(db, firstIndex-1)
 			require.NoError(t, err)
 			require.Equal(t, firstIndex, boundary)
 			key, err = selectEncryptionKeyFromDB(db, firstIndex-1)
@@ -335,7 +335,7 @@ func TestMissingFirstEncryptionKey(t *testing.T) {
 	rawdb.WriteHighestSyncedEncryptionKeyId(db, 0)
 	_, err := selectEncryptionKeyFromDB(db, 0)
 	require.Error(t, err)
-	_, err = findNextKeyRotationBoundary(db, 0)
+	_, err = rawdb.NextEncryptionKeyBoundary(db, 0)
 	require.Error(t, err)
 }
 

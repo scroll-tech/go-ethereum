@@ -21,6 +21,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
+	"github.com/scroll-tech/go-ethereum/common"
+	"github.com/scroll-tech/go-ethereum/consensus"
 	"github.com/scroll-tech/go-ethereum/consensus/ethash"
 	"github.com/scroll-tech/go-ethereum/core/rawdb"
 	"github.com/scroll-tech/go-ethereum/core/types"
@@ -228,4 +232,48 @@ func TestCalcGasLimit(t *testing.T) {
 			t.Errorf("test %d: have %d want %d", i, have, want)
 		}
 	}
+}
+
+func TestValidateV2L1MessageBoundary(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	defer db.Close()
+	config := params.TestChainConfig.Clone()
+	config.EuclidV2Time = new(uint64)
+	v := NewBlockValidator(config, &BlockChain{db: db}, nil)
+	parent := common.Hash{1}
+	rawdb.WriteFirstQueueIndexNotInL2Block(db, parent, 0)
+	rawdb.WriteL1MessageV2StartIndex(db, 0)
+	target := common.Address{1}
+	first := types.L1MessageTx{QueueIndex: 0, To: &target}
+	second := types.L1MessageTx{QueueIndex: 1, To: &target}
+	block := types.NewBlockWithHeader(&types.Header{ParentHash: parent})
+	pair := block.WithBody([]*types.Transaction{types.NewTx(&first), types.NewTx(&second)}, nil)
+
+	rawdb.WriteL1Message(db, first)
+	require.ErrorIs(t, v.ValidateL1Messages(pair), consensus.ErrMissingL1MessageData)
+	rawdb.WriteL1Message(db, second)
+	require.NoError(t, v.ValidateL1Messages(pair))
+	changed := first
+	changed.Data = []byte{1}
+	require.ErrorIs(t, v.ValidateL1Messages(block.WithBody([]*types.Transaction{types.NewTx(&changed)}, nil)), consensus.ErrUnknownL1Message)
+
+	rawdb.WriteEncryptionKey(db, types.EncryptionKey{KeyId: 0, MsgIndex: 1})
+	require.ErrorIs(t, v.ValidateL1Messages(block.WithBody([]*types.Transaction{types.NewTx(&changed)}, nil)), consensus.ErrUnknownL1Message)
+	require.ErrorContains(t, v.ValidateL1Messages(pair), "cross a key rotation")
+
+	rawdb.WriteFirstQueueIndexNotInL2Block(db, parent, 1)
+	second.Data = []byte{2}
+	require.NoError(t, v.ValidateL1Messages(block.WithBody([]*types.Transaction{types.NewTx(&second)}, nil)))
+	second.Gas++
+	require.ErrorIs(t, v.ValidateL1Messages(block.WithBody([]*types.Transaction{types.NewTx(&second)}, nil)), consensus.ErrUnknownL1Message)
+	second.Gas--
+
+	// A validium from genesis can rewrite index zero.
+	rawdb.WriteEncryptionKey(db, types.EncryptionKey{KeyId: 0, MsgIndex: 0})
+	rawdb.WriteFirstQueueIndexNotInL2Block(db, parent, 0)
+	require.NoError(t, v.ValidateL1Messages(block.WithBody([]*types.Transaction{types.NewTx(&changed)}, nil)))
+	rawdb.WriteEncryptionKey(db, types.EncryptionKey{KeyId: 1, MsgIndex: 1})
+	require.ErrorContains(t, v.ValidateL1Messages(pair), "cross a key rotation")
+	rawdb.WriteFirstQueueIndexNotInL2Block(db, parent, 1)
+	require.NoError(t, v.ValidateL1Messages(block.WithBody([]*types.Transaction{types.NewTx(&second)}, nil)))
 }

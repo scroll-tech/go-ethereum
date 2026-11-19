@@ -40,9 +40,9 @@ const (
 )
 
 var (
-	l1MessageTotalCounter        = metrics.NewRegisteredCounter("rollup/l1/message", nil)
-	encryptionKeysSyncedCounter  = metrics.NewRegisteredCounter("rollup/encryption_keys/synced", nil)
-	encryptionKeysActiveGauge    = metrics.NewRegisteredGauge("rollup/encryption_keys/active", nil)
+	l1MessageTotalCounter       = metrics.NewRegisteredCounter("rollup/l1/message", nil)
+	encryptionKeysSyncedCounter = metrics.NewRegisteredCounter("rollup/encryption_keys/synced", nil)
+	encryptionKeysActiveGauge   = metrics.NewRegisteredGauge("rollup/encryption_keys/active", nil)
 )
 
 // SyncService collects all L1 messages and stores them in a local database.
@@ -208,6 +208,10 @@ func (s *SyncService) fetchMessages() {
 
 	// keep track of next queue index we're expecting to see
 	queueIndex := rawdb.ReadHighestSyncedQueueIndex(s.db)
+	var nextIndex uint64
+	if queueIndex != 0 || len(rawdb.ReadL1MessageRLP(s.db, 0)) != 0 {
+		nextIndex = queueIndex + 1
+	}
 
 	// read start index of very first L1MessageV2 from database
 	l1MessageV2StartIndex := rawdb.ReadL1MessageV2StartIndex(s.db)
@@ -264,25 +268,28 @@ func (s *SyncService) fetchMessages() {
 			to = latestConfirmed
 		}
 
-		queryL1MessagesV1 := l1MessageV2StartIndex == nil
-		msgsV1, msgsV2, err := s.client.fetchMessagesInRange(s.ctx, from, to, queryL1MessagesV1)
-		if err != nil {
-			// flush pending writes to database
-			if from > 0 {
-				flush(from - 1)
-			}
-			log.Warn("Failed to fetch L1 messages in range", "fromBlock", from, "toBlock", to, "err", err)
-			return
-		}
-
 		// Fetch encryption keys in the same block range (atomic with L1 messages)
-		encryptionKeys, err := s.client.fetchEncryptionKeysInRange(s.ctx, from, to)
+		encryptionKeys, activation, err := s.client.fetchEncryptionKeysInRange(s.ctx, from, to)
 		if err != nil {
 			// flush pending writes to database
 			if from > 0 {
 				flush(from - 1)
 			}
 			log.Warn("Failed to fetch encryption keys in range", "fromBlock", from, "toBlock", to, "err", err)
+			return
+		}
+
+		if activation != nil {
+			activation.nextIndex = nextIndex
+		}
+		queryL1MessagesV1 := l1MessageV2StartIndex == nil
+		msgsV1, msgsV2, err := s.client.fetchMessagesInRange(s.ctx, from, to, queryL1MessagesV1, activation)
+		if err != nil {
+			// flush pending writes to database
+			if from > 0 {
+				flush(from - 1)
+			}
+			log.Warn("Failed to fetch L1 messages in range", "fromBlock", from, "toBlock", to, "err", err)
 			return
 		}
 
@@ -307,6 +314,14 @@ func (s *SyncService) fetchMessages() {
 					"keyLength", len(key.Key))
 			}
 
+			if activation != nil {
+				// Preserve the effective index when a sync range is replayed.
+				if stored := rawdb.ReadEncryptionKey(s.db, 0); stored != nil {
+					encryptionKeys[activation.keyOffset].MsgIndex = stored.MsgIndex
+				} else {
+					encryptionKeys[activation.keyOffset].MsgIndex = activation.nextIndex
+				}
+			}
 			rawdb.WriteEncryptionKeys(batchWriter, encryptionKeys)
 		}
 
@@ -359,6 +374,7 @@ func (s *SyncService) fetchMessages() {
 
 			// store message to database (collected in memory and flushed periodically)
 			rawdb.WriteL1Message(batchWriter, msg)
+			nextIndex = msg.QueueIndex + 1
 			numMsgsCollected++
 		}
 

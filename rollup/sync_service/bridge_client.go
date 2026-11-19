@@ -80,7 +80,7 @@ func newBridgeClient(ctx context.Context, l1Client EthClient, l1ChainId uint64, 
 
 // fetchMessagesInRange retrieves and parses all L1 messages between the
 // provided from and to L1 block numbers (inclusive).
-func (c *BridgeClient) fetchMessagesInRange(ctx context.Context, from, to uint64, queryL1MessagesV1 bool) ([]types.L1MessageTx, []types.L1MessageTx, error) {
+func (c *BridgeClient) fetchMessagesInRange(ctx context.Context, from, to uint64, queryL1MessagesV1 bool, activation *keyActivation) ([]types.L1MessageTx, []types.L1MessageTx, error) {
 	log.Trace("BridgeClient fetchMessagesInRange", "fromBlock", from, "toBlock", to)
 
 	var msgsV1, msgsV2 []types.L1MessageTx
@@ -107,6 +107,7 @@ func (c *BridgeClient) fetchMessagesInRange(ctx context.Context, from, to uint64
 				return nil, nil, fmt.Errorf("invalid QueueTransaction event: QueueIndex = %v, GasLimit = %v", event.QueueIndex, event.GasLimit)
 			}
 
+			activation.observe(event)
 			msgsV1 = append(msgsV1, types.L1MessageTx{
 				QueueIndex: event.QueueIndex,
 				Gas:        event.GasLimit.Uint64(),
@@ -143,6 +144,7 @@ func (c *BridgeClient) fetchMessagesInRange(ctx context.Context, from, to uint64
 			return nil, nil, fmt.Errorf("invalid QueueTransaction event: QueueIndex = %v, GasLimit = %v", event.QueueIndex, event.GasLimit)
 		}
 
+		activation.observe(event)
 		msgsV2 = append(msgsV2, types.L1MessageTx{
 			QueueIndex: event.QueueIndex,
 			Gas:        event.GasLimit.Uint64(),
@@ -160,12 +162,31 @@ func (c *BridgeClient) fetchMessagesInRange(ctx context.Context, from, to uint64
 	return msgsV1, msgsV2, nil
 }
 
+// K0 can report index zero even when the queue already contains rollup messages.
+type keyActivation struct {
+	keyOffset int
+	log       types.Log
+	nextIndex uint64
+}
+
+func (a *keyActivation) observe(event *L1MessageQueueQueueTransaction) {
+	if a == nil {
+		return
+	}
+	before := event.Raw.BlockNumber < a.log.BlockNumber ||
+		(event.Raw.BlockNumber == a.log.BlockNumber && event.Raw.Index < a.log.Index)
+	if before && event.QueueIndex >= a.nextIndex {
+		a.nextIndex = event.QueueIndex + 1
+	}
+}
+
 // fetchEncryptionKeysInRange retrieves and parses all NewEncryptionKey events between the
 // provided from and to L1 block numbers (inclusive).
-func (c *BridgeClient) fetchEncryptionKeysInRange(ctx context.Context, from, to uint64) ([]types.EncryptionKey, error) {
+func (c *BridgeClient) fetchEncryptionKeysInRange(ctx context.Context, from, to uint64) ([]types.EncryptionKey, *keyActivation, error) {
 	log.Trace("BridgeClient fetchEncryptionKeysInRange", "fromBlock", from, "toBlock", to)
 
 	var keys []types.EncryptionKey
+	var activation *keyActivation
 
 	opts := bind.FilterOpts{
 		Start:   from,
@@ -186,7 +207,7 @@ func (c *BridgeClient) fetchEncryptionKeysInRange(ctx context.Context, from, to 
 
 	logs, err := c.client.FilterLogs(opts.Context, query)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	for _, vLog := range logs {
@@ -199,22 +220,22 @@ func (c *BridgeClient) fetchEncryptionKeysInRange(ctx context.Context, from, to 
 
 		err := l1.ScrollChainValidiumABI.UnpackIntoInterface(&event, "NewEncryptionKey", vLog.Data)
 		if err != nil {
-			return nil, fmt.Errorf("failed to unpack NewEncryptionKey event: %w", err)
+			return nil, nil, fmt.Errorf("failed to unpack NewEncryptionKey event: %w", err)
 		}
 
 		// Extract keyId from indexed parameter (first topic after event signature)
 		if len(vLog.Topics) < 2 {
-			return nil, fmt.Errorf("NewEncryptionKey event missing keyId topic")
+			return nil, nil, fmt.Errorf("NewEncryptionKey event missing keyId topic")
 		}
 		event.KeyId = new(big.Int).SetBytes(vLog.Topics[1].Bytes())
 
 		if !event.KeyId.IsUint64() || !event.MsgIndex.IsUint64() {
-			return nil, fmt.Errorf("invalid NewEncryptionKey event: KeyId = %v, MsgIndex = %v", event.KeyId, event.MsgIndex)
+			return nil, nil, fmt.Errorf("invalid NewEncryptionKey event: KeyId = %v, MsgIndex = %v", event.KeyId, event.MsgIndex)
 		}
 
 		// Validate key length: ECIES public keys are 33 bytes (compressed) or 65 bytes (uncompressed)
 		if len(event.Key) != 33 && len(event.Key) != 65 {
-			return nil, fmt.Errorf("invalid encryption key length %d for keyId %d (expected 33 or 65 bytes)", len(event.Key), event.KeyId.Uint64())
+			return nil, nil, fmt.Errorf("invalid encryption key length %d for keyId %d (expected 33 or 65 bytes)", len(event.Key), event.KeyId.Uint64())
 		}
 
 		encKey := types.EncryptionKey{
@@ -230,10 +251,13 @@ func (c *BridgeClient) fetchEncryptionKeysInRange(ctx context.Context, from, to 
 			"blockNumber", vLog.BlockNumber,
 			"txHash", vLog.TxHash.Hex())
 
+		if encKey.KeyId == 0 && encKey.MsgIndex == 0 {
+			activation = &keyActivation{log: vLog, keyOffset: len(keys)}
+		}
 		keys = append(keys, encKey)
 	}
 
-	return keys, nil
+	return keys, activation, nil
 }
 
 func (c *BridgeClient) getLatestConfirmedBlockNumber(ctx context.Context) (uint64, error) {

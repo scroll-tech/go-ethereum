@@ -2,6 +2,7 @@ package rawdb
 
 import (
 	"bytes"
+	"fmt"
 	"math/big"
 
 	"github.com/scroll-tech/go-ethereum/core/types"
@@ -94,4 +95,36 @@ func ReadLatestEncryptionKeyID(db ethdb.Reader) (uint64, bool) {
 	}
 
 	return number.Uint64(), true
+}
+
+// NextEncryptionKeyBoundary returns the next registration index or MaxUint64 when none follows.
+func NextEncryptionKeyBoundary(db ethdb.Reader, queueIndex uint64) (uint64, error) {
+	highestKeyId, registered := ReadLatestEncryptionKeyID(db)
+	if !registered {
+		return ^uint64(0), nil
+	}
+
+	// Find the smallest msgIndex that is > queueIndex
+	// Loop backwards: most likely processing recent messages, so next rotation is near the end
+	var nextRotationIndex uint64 = ^uint64(0)
+
+	for keyId := highestKeyId; ; keyId-- {
+		encKey := ReadEncryptionKey(db, keyId)
+		if encKey == nil {
+			return 0, fmt.Errorf("missing encryption key in database: keyId %d", keyId)
+		}
+
+		// Selection based on msgIndex vs queueIndex (keyId is just for DB access)
+		if encKey.MsgIndex > queueIndex {
+			// Keep updating - going backwards, we want the smallest one
+			nextRotationIndex = encKey.MsgIndex
+		}
+
+		// Break at keyId 0 (can't use keyId >= 0 in loop condition with unsigned)
+		if keyId == 0 {
+			break
+		}
+	}
+
+	return nextRotationIndex, nil
 }

@@ -80,48 +80,6 @@ var (
 	missingAncestorRCCounter  = metrics.NewRegisteredCounter("miner/missing_ancestor_rc", nil)
 )
 
-// findNextKeyRotationBoundary finds the msgIndex at which the next key rotation occurs
-// after the given queue index. Returns math.MaxUint64 if there is no subsequent rotation.
-//
-// This is used to efficiently find key rotation boundaries when collecting L1 messages.
-//
-// IMPORTANT: Key selection is based on L1 message queueIndex vs encryption key msgIndex,
-// NOT on keyId. The keyId is only used as a database index to iterate through stored keys.
-// The actual rotation boundary is determined by comparing EncryptionKey.MsgIndex with queueIndex.
-//
-// Optimization: Loop backwards from highest key since we're usually processing recent messages
-// with the latest key, making the next rotation boundary likely to be near the end.
-func findNextKeyRotationBoundary(db ethdb.Reader, queueIndex uint64) (uint64, error) {
-	highestKeyId, registered := rawdb.ReadLatestEncryptionKeyID(db)
-	if !registered {
-		return ^uint64(0), nil
-	}
-
-	// Find the smallest msgIndex that is > queueIndex
-	// Loop backwards: most likely processing recent messages, so next rotation is near the end
-	var nextRotationIndex uint64 = ^uint64(0)
-
-	for keyId := highestKeyId; ; keyId-- {
-		encKey := rawdb.ReadEncryptionKey(db, keyId)
-		if encKey == nil {
-			return 0, fmt.Errorf("missing encryption key in database: keyId %d", keyId)
-		}
-
-		// Selection based on msgIndex vs queueIndex (keyId is just for DB access)
-		if encKey.MsgIndex > queueIndex {
-			// Keep updating - going backwards, we want the smallest one
-			nextRotationIndex = encKey.MsgIndex
-		}
-
-		// Break at keyId 0 (can't use keyId >= 0 in loop condition with unsigned)
-		if keyId == 0 {
-			break
-		}
-	}
-
-	return nextRotationIndex, nil
-}
-
 // selectEncryptionKeyFromDB queries the database to find the appropriate encryption key
 // for the given L1 message queue index. It finds the key with the highest msgIndex <= queueIndex.
 //
@@ -590,7 +548,7 @@ func (w *worker) collectPendingL1Messages(startIndex uint64) []types.L1MessageTx
 	// querying the encryption key for every message.
 
 	db := w.eth.ChainDb()
-	nextRotationIndex, err := findNextKeyRotationBoundary(db, startIndex)
+	nextRotationIndex, err := rawdb.NextEncryptionKeyBoundary(db, startIndex)
 	if err != nil {
 		log.Warn("Failed to find next key rotation boundary, skipping L1 messages for this block",
 			"startIndex", startIndex, "err", err)

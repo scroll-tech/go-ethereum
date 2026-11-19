@@ -74,15 +74,18 @@ func WriteHighestSyncedEncryptionKeyId(db ethdb.KeyValueWriter, keyId uint64) {
 // ReadHighestSyncedEncryptionKeyId retrieves the highest synced encryption key ID.
 // Returns 0 if no keys have been synced yet (bootstrap mode).
 func ReadHighestSyncedEncryptionKeyId(db ethdb.Reader) uint64 {
+	id, _ := ReadLatestEncryptionKeyID(db)
+	return id
+}
+
+// ReadLatestEncryptionKeyID distinguishes the first registration from an empty database.
+func ReadLatestEncryptionKeyID(db ethdb.Reader) (uint64, bool) {
 	data, err := db.Get(highestSyncedEncryptionKeyId)
 	if err != nil && isNotFoundErr(err) {
-		return 0
+		return 0, false
 	}
 	if err != nil {
 		log.Crit("Failed to read highest synced encryption key ID from database", "err", err)
-	}
-	if len(data) == 0 {
-		return 0
 	}
 
 	number := new(big.Int).SetBytes(data)
@@ -90,5 +93,5 @@ func ReadHighestSyncedEncryptionKeyId(db ethdb.Reader) uint64 {
 		log.Crit("Unexpected highest synced encryption key ID in database", "number", number)
 	}
 
-	return number.Uint64()
+	return number.Uint64(), true
 }

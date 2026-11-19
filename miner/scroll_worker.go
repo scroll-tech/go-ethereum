@@ -92,16 +92,8 @@ var (
 // Optimization: Loop backwards from highest key since we're usually processing recent messages
 // with the latest key, making the next rotation boundary likely to be near the end.
 func findNextKeyRotationBoundary(db ethdb.Reader, queueIndex uint64) (uint64, error) {
-	highestKeyId := rawdb.ReadHighestSyncedEncryptionKeyId(db)
-
-	// Bootstrap mode or single key: no keys synced yet
-	if highestKeyId == 0 {
-		key0 := rawdb.ReadEncryptionKey(db, 0)
-		if key0 == nil {
-			// No keys at all
-			return ^uint64(0), nil
-		}
-		// Only one key exists, no rotation
+	highestKeyId, registered := rawdb.ReadLatestEncryptionKeyID(db)
+	if !registered {
 		return ^uint64(0), nil
 	}
 
@@ -142,19 +134,11 @@ func findNextKeyRotationBoundary(db ethdb.Reader, queueIndex uint64) (uint64, er
 // Optimization: Loop backwards from highest key since we're usually processing recent messages
 // with the latest key. In most cases, the latest key is the correct one.
 //
-// Returns the compressed public key (33 bytes) to use for decryption, or error if no key is available.
+// Returns nil before the first registration applies. A missing registered key returns an error.
 func selectEncryptionKeyFromDB(db ethdb.Reader, queueIndex uint64) ([]byte, error) {
-	highestKeyId := rawdb.ReadHighestSyncedEncryptionKeyId(db)
-
-	// Bootstrap mode: no keys synced yet
-	if highestKeyId == 0 {
-		// Try to read key 0
-		key0 := rawdb.ReadEncryptionKey(db, 0)
-		if key0 == nil {
-			return nil, fmt.Errorf("no encryption keys synced in database")
-		}
-		// Key 0 should be valid for all messages in bootstrap mode
-		return key0.Key, nil
+	highestKeyId, registered := rawdb.ReadLatestEncryptionKeyID(db)
+	if !registered {
+		return nil, nil
 	}
 
 	// Find the key with highest msgIndex <= queueIndex
@@ -178,7 +162,7 @@ func selectEncryptionKeyFromDB(db ethdb.Reader, queueIndex uint64) ([]byte, erro
 	}
 
 	// No key found - all keys start after this message
-	return nil, fmt.Errorf("no encryption key available for queue index %d (all keys start after this message)", queueIndex)
+	return nil, nil
 }
 
 // prioritizedTransaction represents a single transaction that
@@ -874,6 +858,10 @@ func (w *worker) processTxPool() (bool, error) {
 				log.Error("Failed to select encryption key, stopping L1 message inclusion", "queueIndex", queueIndex, "err", err)
 				l1Messages = l1Messages[:i]
 				break
+			}
+
+			if pubKey == nil {
+				continue
 			}
 
 			// Decrypt with the selected public key

@@ -307,6 +307,38 @@ func TestGenerateBlockWithL1MsgClique(t *testing.T) {
 	testGenerateBlockWithL1Msg(t, true)
 }
 
+func TestFirstEncryptionKey(t *testing.T) {
+	for _, firstIndex := range []uint64{0, 5} {
+		db := rawdb.NewMemoryDatabase()
+		key, err := selectEncryptionKeyFromDB(db, 0)
+		require.NoError(t, err)
+		require.Nil(t, key)
+
+		pubKey := common.FromHex("0x0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+		rawdb.WriteEncryptionKey(db, types.EncryptionKey{KeyId: 0, MsgIndex: firstIndex, Key: pubKey})
+		if firstIndex > 0 {
+			boundary, err := findNextKeyRotationBoundary(db, firstIndex-1)
+			require.NoError(t, err)
+			require.Equal(t, firstIndex, boundary)
+			key, err = selectEncryptionKeyFromDB(db, firstIndex-1)
+			require.NoError(t, err)
+			require.Nil(t, key)
+		}
+		key, err = selectEncryptionKeyFromDB(db, firstIndex)
+		require.NoError(t, err)
+		require.Equal(t, pubKey, key)
+	}
+}
+
+func TestMissingFirstEncryptionKey(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	rawdb.WriteHighestSyncedEncryptionKeyId(db, 0)
+	_, err := selectEncryptionKeyFromDB(db, 0)
+	require.Error(t, err)
+	_, err = findNextKeyRotationBoundary(db, 0)
+	require.Error(t, err)
+}
+
 func TestCollectPendingL1MessagesWithMissingRotationRecord(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
 	defer db.Close()

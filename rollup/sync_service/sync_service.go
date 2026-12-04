@@ -75,6 +75,13 @@ func NewSyncService(ctx context.Context, genesisConfig *params.ChainConfig, node
 		return nil, fmt.Errorf("failed to initialize bridge client: %w", err)
 	}
 
+	// A chain that starts at queue index N expects message N first.
+	if start := genesisConfig.GenesisQueueIndex(); start > 0 &&
+		rawdb.ReadHighestSyncedQueueIndex(db) == 0 && len(rawdb.ReadL1MessageRLP(db, 0)) == 0 {
+		rawdb.WriteHighestSyncedQueueIndex(db, start-1)
+		log.Info("L1 message sync starts at a configured queue index", "startQueueIndex", start)
+	}
+
 	// assume deployment block has 0 messages
 	latestProcessedBlock := nodeConfig.L1DeploymentBlock
 	block := rawdb.ReadSyncedL1BlockNumber(db)

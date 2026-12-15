@@ -807,18 +807,13 @@ func (w *worker) processTxPool() (bool, error) {
 	}
 
 	if w.chainConfig.Scroll.ShouldIncludeL1Messages() && len(l1Messages) > 0 {
-		// Decrypt L1 message payloads using queue-specific keys for rotation support.
-		//
-		// Error handling distinguishes operator errors from user errors:
-		// - ErrMissingPrivateKey (operator error): Stop including L1 messages entirely.
-		//   The sequencer cannot decrypt messages without the correct private key configured.
-		//   Already-processed messages are still included; the block continues with L2 txs.
-		// - ErrDecryptionFailed (user error): Include the message as-is and continue.
-		//   Users can submit invalid encrypted data on L2 which will revert on execution.
+		// Apply the validium rewrite rules with the key in force at each message's queue index.
+		// A message that the rules leave unchanged is included as queued. A message that passes
+		// rules 1-4 while its private key is missing is an operator error: stop including L1
+		// messages, and continue the block with L2 transactions.
 		for i := range l1Messages {
 			queueIndex := l1Messages[i].QueueIndex
 
-			// Select which public key to use by querying the database
 			pubKey, err := selectEncryptionKeyFromDB(w.eth.ChainDb(), queueIndex)
 			if err != nil {
 				log.Error("Failed to select encryption key, stopping L1 message inclusion", "queueIndex", queueIndex, "err", err)
@@ -826,27 +821,25 @@ func (w *worker) processTxPool() (bool, error) {
 				break
 			}
 
+			// Before the first key, every message passes unchanged.
 			if pubKey == nil {
 				continue
 			}
 
-			// Decrypt with the selected public key
-			decrypted, err := validium.DecryptTxDataWithPubKey(l1Messages[i].Data, pubKey)
-			if err == nil {
-				prevHash := types.NewTx(&l1Messages[i]).Hash().Hex()
-				l1Messages[i].Data = decrypted
-				newHash := types.NewTx(&l1Messages[i]).Hash().Hex()
-				log.Info("Decrypted L1 message", "queueIndex", queueIndex, "prevHash", prevHash, "newHash", newHash)
-			} else if errors.Is(err, validium.ErrMissingPrivateKey) {
-				// Operator error: private key not configured. Stop including L1 messages
-				// but continue building the block with what we have so far.
+			data, reason, err := validium.RewriteL1Message(&l1Messages[i], pubKey)
+			if errors.Is(err, validium.ErrMissingPrivateKey) {
 				log.Error("Missing private key for L1 message decryption, stopping L1 message inclusion", "queueIndex", queueIndex, "error", err)
 				l1Messages = l1Messages[:i]
 				break
-			} else {
-				// User error (ErrDecryptionFailed or other): include message as-is, it will revert on execution.
-				log.Warn("Failed to decrypt L1 message, including as-is", "queueIndex", queueIndex, "error", err)
 			}
+			if reason != validium.ReasonNone {
+				log.Info("L1 message not rewritten, including as queued", "queueIndex", queueIndex, "reason", reason)
+				continue
+			}
+			prevHash := types.NewTx(&l1Messages[i]).Hash().Hex()
+			l1Messages[i].Data = data
+			newHash := types.NewTx(&l1Messages[i]).Hash().Hex()
+			log.Info("Rewrote encrypted L1 message", "queueIndex", queueIndex, "prevHash", prevHash, "newHash", newHash)
 		}
 
 		log.Trace("Processing L1 messages for inclusion", "count", len(l1Messages))

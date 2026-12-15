@@ -2,141 +2,18 @@ package validium
 
 import (
 	"bytes"
-	"errors"
+	"encoding/json"
 	"math/big"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/scroll-tech/go-ethereum/common"
+	"github.com/scroll-tech/go-ethereum/common/hexutil"
+	"github.com/scroll-tech/go-ethereum/core/types"
 
 	ecies "github.com/scroll-tech/ecies-go/v2"
 )
-
-func TestDepositERC20NotEncrypted(t *testing.T) {
-	defer resetKeyState()
-
-	// Setup: configure a key (even though this data isn't encrypted)
-	testKey, _ := ecies.NewPrivateKeyFromHex("32d11e92cdb5ed666faa2ec639a03c63dfd730b6ae41f1306a59f1d1e9201b59")
-	SetSequencerKeys([]*ecies.PrivateKey{testKey})
-
-	data := common.Hex2Bytes("8ef1332e000000000000000000000000f1af3b23de0a5ca3cab7261cb0061c0d779a5c7b00000000000000000000000033b60d5dd260d453cac3782b0bdc01ce84672142000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000e9cd600000000000000000000000000000000000000000000000000000000000000a000000000000000000000000000000000000000000000000000000000000000e48431f5c1000000000000000000000000a0b86991c6218b36c1d19d4a2e9eb0ce3606eb4800000000000000000000000006efdbff2a14a7c8e15944d1f4a48f9f95f663a4000000000000000000000000f4e147db314947fc1275a8cbb6cde48c510cd8cf0000000000000000000000003a6a724595184dda4be69db1ce726f2ac3d66b870000000000000000000000000000000000000000000000000000000783a8a06400000000000000000000000000000000000000000000000000000000000000c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
-
-	// Non-encrypted data should pass through unchanged regardless of pubKey
-	compressedPubKey := testKey.PublicKey.Bytes(true)
-	newData, err := DecryptTxDataWithPubKey(data, compressedPubKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if !bytes.Equal(data, newData) {
-		t.Errorf("expected %s, got %s", data, newData)
-	}
-}
-
-func TestDecryptRelayMessage(t *testing.T) {
-	defer resetKeyState()
-
-	testKey, _ := ecies.NewPrivateKeyFromHex("32d11e92cdb5ed666faa2ec639a03c63dfd730b6ae41f1306a59f1d1e9201b59")
-	SetSequencerKeys([]*ecies.PrivateKey{testKey})
-
-	// Address encrypted using eciesjs.
-	target := common.HexToAddress("127b15f37acbeaa4188a3388689445ae892787bc")
-	targetEncrypted := common.Hex2Bytes("047228ab6bed95b93ceef9a64da739375952d1c53cf3dd9a20b76821d74f393dd1a8cd854afd67d8ad5dc0672314c5c059d7b3ba1479fe1efc522b3049351969da362cabc57d7a99446e4341ad6fce79a38b6ed3cc1bb6b51858660b3f365cf45ceea21a1ea08aa65a4107d8cc27c5462153321e27")
-
-	// Assume we see a "relayMessageEncrypted(...)" call with no payload.
-	encryptedArgs := relayMessageEncryptedArgs{
-		Sender:       common.Address{},
-		Target:       targetEncrypted,
-		Value:        big.NewInt(0),
-		MessageNonce: big.NewInt(0),
-		Message:      []byte{},
-	}
-
-	encryptedCall, err := encryptedArgs.packFunctionCall()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Process call, decrypt payload.
-	compressedPubKey := testKey.PublicKey.Bytes(true)
-	decryptedCall, err := DecryptTxDataWithPubKey(encryptedCall, compressedPubKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var decryptedArgs relayMessageArgs
-	err = unpackArguments("relayMessage", &decryptedArgs, decryptedCall[4:])
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if decryptedArgs.Target != target {
-		t.Errorf("expected target %s, got %s", target.Hex(), decryptedArgs.Target.Hex())
-	}
-}
-
-func TestDecryptDepositERC20Message(t *testing.T) {
-	defer resetKeyState()
-
-	testKey, _ := ecies.NewPrivateKeyFromHex("32d11e92cdb5ed666faa2ec639a03c63dfd730b6ae41f1306a59f1d1e9201b59")
-	SetSequencerKeys([]*ecies.PrivateKey{testKey})
-
-	// Address encrypted using eciesjs.
-	target := common.HexToAddress("127b15f37acbeaa4188a3388689445ae892787bc")
-	targetEncrypted := common.Hex2Bytes("047228ab6bed95b93ceef9a64da739375952d1c53cf3dd9a20b76821d74f393dd1a8cd854afd67d8ad5dc0672314c5c059d7b3ba1479fe1efc522b3049351969da362cabc57d7a99446e4341ad6fce79a38b6ed3cc1bb6b51858660b3f365cf45ceea21a1ea08aa65a4107d8cc27c5462153321e27")
-
-	// Assume we see a "relayMessage(...)" call with "finalizeDepositERC20Encrypted(...)" payload.
-	encryptedInnerArgs := finalizeDepositERC20EncryptedArgs{
-		Token:   common.Address{},
-		L2Token: common.Address{},
-		From:    common.Address{},
-		To:      targetEncrypted,
-		Amount:  big.NewInt(0),
-		L2Data:  []byte{},
-	}
-
-	encryptedInnerCall, err := encryptedInnerArgs.packFunctionCall()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	encryptedOuterArgs := relayMessageArgs{
-		Sender:       common.Address{},
-		Target:       common.Address{}, // normally this would be the erc20 gateway address
-		Value:        big.NewInt(0),
-		MessageNonce: big.NewInt(0),
-		Message:      encryptedInnerCall,
-	}
-
-	encryptedOuterCall, err := encryptedOuterArgs.packFunctionCall()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Process call, decrypt payload.
-	compressedPubKey := testKey.PublicKey.Bytes(true)
-	decryptedOuterCall, err := DecryptTxDataWithPubKey(encryptedOuterCall, compressedPubKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var decryptedOuterArgs relayMessageArgs
-	err = unpackArguments("relayMessage", &decryptedOuterArgs, decryptedOuterCall[4:])
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var decryptedInnerArgs finalizeDepositERC20Args
-	err = unpackArguments("finalizeDepositERC20", &decryptedInnerArgs, decryptedOuterArgs.Message[4:])
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if decryptedInnerArgs.To != target {
-		t.Errorf("expected target %s, got %s", target.Hex(), decryptedOuterArgs.Target.Hex())
-	}
-}
-
-// Tests for key rotation support
 
 // resetKeyState resets global key state to avoid test pollution
 func resetKeyState() {
@@ -145,140 +22,137 @@ func resetKeyState() {
 	sequencerKeys = nil
 }
 
-// TestDecryptTxDataWithPubKey_SingleKey tests decryption with a single key
-func TestDecryptTxDataWithPubKey_SingleKey(t *testing.T) {
+// rewriteVector is one shared test vector. The prover runs the same files
+// (validium-migration/rewrite-tests in the migration repo generates them).
+type rewriteVector struct {
+	Name    string `json:"name"`
+	Message struct {
+		QueueIndex uint64         `json:"queueIndex"`
+		Sender     common.Address `json:"sender"`
+		Target     common.Address `json:"target"`
+		Value      *hexutil.Big   `json:"value"`
+		GasLimit   uint64         `json:"gasLimit"`
+		Data       hexutil.Bytes  `json:"data"`
+	} `json:"message"`
+	PrivateKey hexutil.Bytes `json:"privateKey"`
+	NoKey      bool          `json:"noKey"`
+	Expect     struct {
+		Kind   string        `json:"kind"`
+		Data   hexutil.Bytes `json:"data"`
+		Reason Reason        `json:"reason"`
+	} `json:"expect"`
+}
+
+func TestRewriteVectors(t *testing.T) {
 	defer resetKeyState()
 
-	// Setup: generate test key
-	testKey, _ := ecies.NewPrivateKeyFromHex("32d11e92cdb5ed666faa2ec639a03c63dfd730b6ae41f1306a59f1d1e9201b59")
-	SetSequencerKeys([]*ecies.PrivateKey{testKey})
-
-	// Address encrypted using eciesjs
-	target := common.HexToAddress("127b15f37acbeaa4188a3388689445ae892787bc")
-	targetEncrypted := common.Hex2Bytes("047228ab6bed95b93ceef9a64da739375952d1c53cf3dd9a20b76821d74f393dd1a8cd854afd67d8ad5dc0672314c5c059d7b3ba1479fe1efc522b3049351969da362cabc57d7a99446e4341ad6fce79a38b6ed3cc1bb6b51858660b3f365cf45ceea21a1ea08aa65a4107d8cc27c5462153321e27")
-
-	// Create encrypted relay message call
-	encryptedArgs := relayMessageEncryptedArgs{
-		Sender:       common.Address{},
-		Target:       targetEncrypted,
-		Value:        big.NewInt(0),
-		MessageNonce: big.NewInt(0),
-		Message:      []byte{},
+	files, err := filepath.Glob("testdata/rewrite/*.json")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no vectors: %v", err)
 	}
+	for _, file := range files {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var vectors []rewriteVector
+		if err := json.Unmarshal(raw, &vectors); err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		for _, v := range vectors {
+			t.Run(v.Name, func(t *testing.T) {
+				key := ecies.NewPrivateKeyFromBytes(v.PrivateKey)
+				if v.NoKey {
+					SetSequencerKeys(nil)
+				} else {
+					SetSequencerKeys([]*ecies.PrivateKey{key})
+				}
+				target := v.Message.Target
+				msg := &types.L1MessageTx{
+					QueueIndex: v.Message.QueueIndex,
+					Gas:        v.Message.GasLimit,
+					To:         &target,
+					Value:      v.Message.Value.ToInt(),
+					Data:       v.Message.Data,
+					Sender:     v.Message.Sender,
+				}
 
-	encryptedCall, err := encryptedArgs.packFunctionCall()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Decrypt using the public key
-	compressedPubKey := testKey.PublicKey.Bytes(true)
-	decryptedCall, err := DecryptTxDataWithPubKey(encryptedCall, compressedPubKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var decryptedArgs relayMessageArgs
-	err = unpackArguments("relayMessage", &decryptedArgs, decryptedCall[4:])
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if decryptedArgs.Target != target {
-		t.Errorf("expected target %s, got %s", target.Hex(), decryptedArgs.Target.Hex())
+				data, reason, err := RewriteL1Message(msg, key.PublicKey.Bytes(true))
+				kind := "rewritten"
+				switch {
+				case err != nil && v.Expect.Kind == "stop":
+					return
+				case err != nil:
+					t.Fatalf("unexpected error: %v", err)
+				case reason != ReasonNone:
+					kind = "unchanged"
+				}
+				if kind != v.Expect.Kind || reason != v.Expect.Reason {
+					t.Fatalf("got %s %q, want %s %q", kind, reason, v.Expect.Kind, v.Expect.Reason)
+				}
+				if !bytes.Equal(data, v.Expect.Data) {
+					t.Fatalf("data differs:\n got %x\nwant %x", data, v.Expect.Data)
+				}
+				if kind == "unchanged" && len(data) > 0 && &data[0] != &msg.Data[0] {
+					t.Fatal("unchanged data must be the original slice, not a new encoding")
+				}
+			})
+		}
 	}
 }
 
-// TestDecryptTxDataWithPubKey_MultipleKeys tests that multiple keys can be configured
-func TestDecryptTxDataWithPubKey_MultipleKeys(t *testing.T) {
+// TestRewriteEciesJS decrypts a recipient that eciesjs encrypted: a check that does not depend on the vector generator.
+func TestRewriteEciesJS(t *testing.T) {
 	defer resetKeyState()
 
-	// Setup: generate multiple test keys
+	testKey, _ := ecies.NewPrivateKeyFromHex("32d11e92cdb5ed666faa2ec639a03c63dfd730b6ae41f1306a59f1d1e9201b59")
+	SetSequencerKeys([]*ecies.PrivateKey{testKey})
+
+	recipient := common.HexToAddress("127b15f37acbeaa4188a3388689445ae892787bc")
+	ciphertext := common.Hex2Bytes("047228ab6bed95b93ceef9a64da739375952d1c53cf3dd9a20b76821d74f393dd1a8cd854afd67d8ad5dc0672314c5c059d7b3ba1479fe1efc522b3049351969da362cabc57d7a99446e4341ad6fce79a38b6ed3cc1bb6b51858660b3f365cf45ceea21a1ea08aa65a4107d8cc27c5462153321e27")
+
+	token, l2Token, from := common.HexToAddress("0x01"), common.HexToAddress("0x02"), common.HexToAddress("0x03")
+	encrypted, err := bridgeABI.Pack("finalizeDepositERC20Encrypted", token, l2Token, from, ciphertext, big.NewInt(5), []byte{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := bridgeABI.Pack("finalizeDepositERC20", token, l2Token, from, recipient, big.NewInt(5), []byte{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack := func(inner []byte) []byte {
+		data, err := bridgeABI.Pack("relayMessage", common.HexToAddress("0x04"), common.HexToAddress("0x05"), big.NewInt(0), big.NewInt(7), inner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+
+	to := common.HexToAddress("0x06")
+	msg := &types.L1MessageTx{Sender: MessengerAlias, To: &to, Value: new(big.Int), Data: pack(encrypted)}
+	data, reason, err := RewriteL1Message(msg, testKey.PublicKey.Bytes(true))
+	if err != nil || reason != ReasonNone {
+		t.Fatalf("got reason %q, err %v", reason, err)
+	}
+	if !bytes.Equal(data, pack(plain)) {
+		t.Fatalf("got %x, want %x", data, pack(plain))
+	}
+}
+
+func TestGetKeyByPubKeyMultipleKeys(t *testing.T) {
+	defer resetKeyState()
+
 	key0, _ := ecies.GenerateKey()
 	key1, _ := ecies.GenerateKey()
-	key2, _ := ecies.GenerateKey()
+	SetSequencerKeys([]*ecies.PrivateKey{key0, key1})
 
-	SetSequencerKeys([]*ecies.PrivateKey{key0, key1, key2})
-
-	// Verify all keys can be retrieved by their public keys
-	pubKey0 := key0.PublicKey.Bytes(true)
-	pubKey1 := key1.PublicKey.Bytes(true)
-	pubKey2 := key2.PublicKey.Bytes(true)
-
-	if _, err := GetKeyByPubKey(pubKey0); err != nil {
-		t.Errorf("failed to get key0: %v", err)
-	}
-	if _, err := GetKeyByPubKey(pubKey1); err != nil {
-		t.Errorf("failed to get key1: %v", err)
-	}
-	if _, err := GetKeyByPubKey(pubKey2); err != nil {
-		t.Errorf("failed to get key2: %v", err)
-	}
-
-	// Test that unknown key returns error
-	unknownKey, _ := ecies.GenerateKey()
-	unknownPubKey := unknownKey.PublicKey.Bytes(true)
-	if _, err := GetKeyByPubKey(unknownPubKey); err == nil {
-		t.Error("expected error for unknown public key")
-	}
-}
-
-// TestDecryptTxDataWithPubKey_NilPubKey tests that nil pubKey returns error
-func TestDecryptTxDataWithPubKey_NilPubKey(t *testing.T) {
-	defer resetKeyState()
-
-	// Setup: configure a key
-	testKey, _ := ecies.NewPrivateKeyFromHex("32d11e92cdb5ed666faa2ec639a03c63dfd730b6ae41f1306a59f1d1e9201b59")
-	SetSequencerKeys([]*ecies.PrivateKey{testKey})
-
-	// Address encrypted using eciesjs
-	targetEncrypted := common.Hex2Bytes("047228ab6bed95b93ceef9a64da739375952d1c53cf3dd9a20b76821d74f393dd1a8cd854afd67d8ad5dc0672314c5c059d7b3ba1479fe1efc522b3049351969da362cabc57d7a99446e4341ad6fce79a38b6ed3cc1bb6b51858660b3f365cf45ceea21a1ea08aa65a4107d8cc27c5462153321e27")
-
-	// Create encrypted relay message call
-	encryptedArgs := relayMessageEncryptedArgs{
-		Sender:       common.Address{},
-		Target:       targetEncrypted,
-		Value:        big.NewInt(0),
-		MessageNonce: big.NewInt(0),
-		Message:      []byte{},
-	}
-
-	encryptedCall, err := encryptedArgs.packFunctionCall()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Decrypt with nil pubKey (should return error)
-	_, err = DecryptTxDataWithPubKey(encryptedCall, nil)
-	if err == nil {
-		t.Error("expected error when calling DecryptTxDataWithPubKey with nil pubKey")
-	}
-}
-
-// TestDecryptAddressRejectsNonUncompressedPrefix checks that only the 0x04 prefix decrypts, as in the prover.
-func TestDecryptAddressRejectsNonUncompressedPrefix(t *testing.T) {
-	defer resetKeyState()
-
-	testKey, _ := ecies.NewPrivateKeyFromHex("32d11e92cdb5ed666faa2ec639a03c63dfd730b6ae41f1306a59f1d1e9201b59")
-	SetSequencerKeys([]*ecies.PrivateKey{testKey})
-	compressedPubKey := testKey.PublicKey.Bytes(true)
-	target := common.HexToAddress("127b15f37acbeaa4188a3388689445ae892787bc")
-	encrypted := common.Hex2Bytes("047228ab6bed95b93ceef9a64da739375952d1c53cf3dd9a20b76821d74f393dd1a8cd854afd67d8ad5dc0672314c5c059d7b3ba1479fe1efc522b3049351969da362cabc57d7a99446e4341ad6fce79a38b6ed3cc1bb6b51858660b3f365cf45ceea21a1ea08aa65a4107d8cc27c5462153321e27")
-
-	if got, err := decryptAddressWithPubKey(encrypted, compressedPubKey); err != nil || got != target {
-		t.Fatalf("prefix 0x04: got %s, %v; want %s", got.Hex(), err, target.Hex())
-	}
-	for prefix := 0; prefix < 256; prefix++ {
-		if prefix == 0x04 {
-			continue
-		}
-		changed := bytes.Clone(encrypted)
-		changed[0] = byte(prefix)
-		if _, err := decryptAddressWithPubKey(changed, compressedPubKey); !errors.Is(err, ErrDecryptionFailed) {
-			t.Errorf("prefix 0x%02x: got %v, want ErrDecryptionFailed", prefix, err)
+	for i, k := range []*ecies.PrivateKey{key0, key1} {
+		if _, err := GetKeyByPubKey(k.PublicKey.Bytes(true)); err != nil {
+			t.Errorf("key %d: %v", i, err)
 		}
 	}
-	if _, err := decryptAddressWithPubKey(nil, compressedPubKey); !errors.Is(err, ErrDecryptionFailed) {
-		t.Errorf("empty ciphertext: got %v, want ErrDecryptionFailed", err)
+	unknown, _ := ecies.GenerateKey()
+	if _, err := GetKeyByPubKey(unknown.PublicKey.Bytes(true)); err == nil {
+		t.Error("expected an error for an unknown public key")
 	}
 }

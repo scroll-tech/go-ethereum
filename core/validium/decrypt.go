@@ -5,324 +5,161 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 
 	"github.com/scroll-tech/go-ethereum/accounts/abi"
 	"github.com/scroll-tech/go-ethereum/common"
-	"github.com/scroll-tech/go-ethereum/log"
+	"github.com/scroll-tech/go-ethereum/core/types"
 
 	ecies "github.com/scroll-tech/ecies-go/v2"
 )
 
-var (
-	// ErrMissingPrivateKey indicates the operator has not configured the required private key.
-	// This is an operator error that requires fixing the sequencer configuration.
-	ErrMissingPrivateKey = errors.New("missing private key for encryption key")
+// ErrMissingPrivateKey: an L1 message passes rules 1-4, and the operator has not configured the
+// private key in force. The sequencer must stop including L1 messages.
+var ErrMissingPrivateKey = errors.New("missing private key for encryption key")
 
-	// ErrDecryptionFailed indicates the encrypted data could not be decrypted.
-	// This is typically a user error (invalid encrypted data, wrong key used, or garbage data).
-	ErrDecryptionFailed = errors.New("decryption failed")
-)
+// Reason says why RewriteL1Message left a message unchanged. The prover reports the same codes.
+type Reason string
 
+// Reasons, in rule order. ReasonNone means the message is rewritten.
 const (
-	relayMessage                  = "relayMessage"
-	relayMessageEncrypted         = "relayMessageEncrypted"
-	finalizeDepositERC20          = "finalizeDepositERC20"
-	finalizeDepositERC20Encrypted = "finalizeDepositERC20Encrypted"
+	ReasonNone    Reason = ""
+	NotMessenger  Reason = "NOT_MESSENGER"
+	NotRelay      Reason = "NOT_RELAY"
+	NotEncrypted  Reason = "NOT_ENCRYPTED"
+	BadCiphertext Reason = "BAD_CIPHERTEXT"
+	DecryptFailed Reason = "DECRYPT_FAILED"
 )
+
+// MessengerAlias is the L2 alias of the L1 messenger. Only the messenger can queue a message with
+// this sender. The prover guest compiles in the same constant; a devnet must put its L1 messenger
+// at the mainnet address.
+var MessengerAlias = common.HexToAddress("0x7885BcBd5CeCEf1336b5300fb5186A12DDD8c478")
+
+// Ciphertext layout: 0x04 ‖ X ‖ Y ‖ nonce(16) ‖ tag(16) ‖ encrypted address(20).
+const ciphertextLength = 1 + 32 + 32 + 16 + 16 + common.AddressLength
 
 var (
-	BridgeABI abi.ABI
+	bridgeABI = mustParseABI(`[
+	{"name":"relayMessage","type":"function","inputs":[
+		{"name":"sender","type":"address"},{"name":"target","type":"address"},
+		{"name":"value","type":"uint256"},{"name":"messageNonce","type":"uint256"},
+		{"name":"message","type":"bytes"}]},
+	{"name":"finalizeDepositERC20","type":"function","inputs":[
+		{"name":"token","type":"address"},{"name":"l2Token","type":"address"},
+		{"name":"from","type":"address"},{"name":"to","type":"address"},
+		{"name":"amount","type":"uint256"},{"name":"l2Data","type":"bytes"}]},
+	{"name":"finalizeDepositERC20Encrypted","type":"function","inputs":[
+		{"name":"token","type":"address"},{"name":"l2Token","type":"address"},
+		{"name":"from","type":"address"},{"name":"to","type":"bytes"},
+		{"name":"amount","type":"uint256"},{"name":"l2Data","type":"bytes"}]}]`)
+
+	relayMessage                  = bridgeABI.Methods["relayMessage"]
+	finalizeDepositERC20          = bridgeABI.Methods["finalizeDepositERC20"]
+	finalizeDepositERC20Encrypted = bridgeABI.Methods["finalizeDepositERC20Encrypted"]
+
+	// secp256k1 field prime.
+	fieldPrime, _ = new(big.Int).SetString("fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f", 16)
 )
 
-func init() {
-	abiJSON := `[{
-		"name": "finalizeDepositERC20",
-		"type": "function",
-		"inputs": [
-			{ "name": "token", "type": "address" },
-			{ "name": "l2Token", "type": "address" },
-			{ "name": "from", "type": "address" },
-			{ "name": "to", "type": "address" },
-			{ "name": "amount", "type": "uint256" },
-			{ "name": "l2Data", "type": "bytes" }
-		],
-		"outputs": []
-	}, {
-		"name": "finalizeDepositERC20Encrypted",
-		"type": "function",
-		"inputs": [
-			{ "name": "token", "type": "address" },
-			{ "name": "l2Token", "type": "address" },
-			{ "name": "from", "type": "address" },
-			{ "name": "to", "type": "bytes" },
-			{ "name": "amount", "type": "uint256" },
-			{ "name": "l2Data", "type": "bytes" }
-		],
-		"outputs": []
-	}, {
-		"name": "relayMessage",
-		"type": "function",
-		"inputs": [
-			{ "name": "sender", "type": "address" },
-			{ "name": "target", "type": "address" },
-			{ "name": "value", "type": "uint256" },
-			{ "name": "messageNonce", "type": "uint256" },
-			{ "name": "message", "type": "bytes" }
-		],
-		"outputs": []
-	}, {
-		"name": "relayMessageEncrypted",
-		"type": "function",
-		"inputs": [
-			{ "name": "sender", "type": "address" },
-			{ "name": "target", "type": "bytes" },
-			{ "name": "value", "type": "uint256" },
-			{ "name": "messageNonce", "type": "uint256" },
-			{ "name": "message", "type": "bytes" }
-		],
-		"outputs": []
-	}]`
-
-	BridgeABI, _ = abi.JSON(bytes.NewReader([]byte(abiJSON)))
+func mustParseABI(s string) abi.ABI {
+	parsed, err := abi.JSON(strings.NewReader(s))
+	if err != nil {
+		panic(err)
+	}
+	return parsed
 }
 
-type relayMessageArgs struct {
-	Sender       common.Address
-	Target       common.Address
-	Value        *big.Int
-	MessageNonce *big.Int
-	Message      []byte
+// RewriteL1Message applies the validium rewrite rules to an L1 message under the key with the given
+// compressed public key. It returns the data to execute, and the reason when that data is msg.Data
+// unchanged, byte for byte. It returns ErrMissingPrivateKey only if rules 1-4 pass and the private
+// key is not configured.
+func RewriteL1Message(msg *types.L1MessageTx, compressedPubKey []byte) ([]byte, Reason, error) {
+	relay, deposit, reason := parseEncryptedDeposit(msg)
+	if reason != ReasonNone {
+		return msg.Data, reason, nil
+	}
+
+	key, err := GetKeyByPubKey(compressedPubKey)
+	if err != nil {
+		return msg.Data, ReasonNone, fmt.Errorf("%w: %v", ErrMissingPrivateKey, err)
+	}
+
+	// Rule 5. Rule 4 fixed the length, so the plaintext is always 20 bytes.
+	plaintext, err := ecies.Decrypt(key, deposit[3].([]byte))
+	if err != nil || len(plaintext) != common.AddressLength {
+		return msg.Data, DecryptFailed, nil
+	}
+
+	inner, err := finalizeDepositERC20.Inputs.Pack(deposit[0], deposit[1], deposit[2], common.BytesToAddress(plaintext), deposit[4], deposit[5])
+	if err != nil {
+		return msg.Data, DecryptFailed, nil
+	}
+	relay[4] = append(append([]byte{}, finalizeDepositERC20.ID...), inner...)
+	outer, err := relayMessage.Inputs.Pack(relay...)
+	if err != nil {
+		return msg.Data, DecryptFailed, nil
+	}
+	return append(append([]byte{}, relayMessage.ID...), outer...), ReasonNone, nil
 }
 
-type relayMessageEncryptedArgs struct {
-	Sender       common.Address
-	Target       []byte // encrypted address
-	Value        *big.Int
-	MessageNonce *big.Int
-	Message      []byte
-}
+// parseEncryptedDeposit applies rules 1-4, which need no key. On success it returns the decoded
+// relayMessage arguments and the decoded deposit arguments.
+func parseEncryptedDeposit(msg *types.L1MessageTx) ([]interface{}, []interface{}, Reason) {
+	// Rule 1.
+	if msg.Sender != MessengerAlias {
+		return nil, nil, NotMessenger
+	}
 
-type finalizeDepositERC20Args struct {
-	Token   common.Address
-	L2Token common.Address
-	From    common.Address
-	To      common.Address
-	Amount  *big.Int
-	L2Data  []byte
-}
-
-type finalizeDepositERC20EncryptedArgs struct {
-	Token   common.Address
-	L2Token common.Address
-	From    common.Address
-	To      []byte // encrypted address
-	Amount  *big.Int
-	L2Data  []byte
-}
-
-// unpackArguments unpacks the payload into the provided struct.
-// The payload should not include the function selector (first 4 bytes).
-func unpackArguments(methodName string, target interface{}, payload []byte) error {
-	method, ok := BridgeABI.Methods[methodName]
+	// Rule 2. The messenger always encodes relayMessage canonically.
+	relay, ok := unpack(relayMessage, msg.Data)
 	if !ok {
-		return fmt.Errorf("method %q not found in ABI", methodName)
+		return nil, nil, NotRelay
 	}
-	values, err := method.Inputs.Unpack(payload)
+
+	// Rule 3. The inner call must also encode back to the same bytes.
+	inner := relay[4].([]byte)
+	deposit, ok := unpack(finalizeDepositERC20Encrypted, inner)
+	if !ok {
+		return nil, nil, NotEncrypted
+	}
+	canonical, err := finalizeDepositERC20Encrypted.Inputs.Pack(deposit...)
+	if err != nil || !bytes.Equal(canonical, inner[4:]) {
+		return nil, nil, NotEncrypted
+	}
+
+	// Rule 4.
+	if !wellFormedCiphertext(deposit[3].([]byte)) {
+		return nil, nil, BadCiphertext
+	}
+	return relay, deposit, ReasonNone
+}
+
+// unpack decodes a call to method. It reports false if the selector differs or the arguments do not decode.
+func unpack(method abi.Method, data []byte) ([]interface{}, bool) {
+	if len(data) < 4 || !bytes.Equal(data[:4], method.ID) {
+		return nil, false
+	}
+	values, err := method.Inputs.Unpack(data[4:])
 	if err != nil {
-		return fmt.Errorf("unpack error: %w", err)
+		return nil, false
 	}
-	return method.Inputs.Copy(target, values)
+	return values, true
 }
 
-// packFunctionCall packs the struct into abi-encoded function call data.
-// The resulting data includes the function selector (first 4 bytes).
-func packFunctionCall(methodName string, args ...interface{}) ([]byte, error) {
-	return BridgeABI.Pack(methodName, args...)
-}
-
-func (v *relayMessageArgs) packFunctionCall() ([]byte, error) {
-	return packFunctionCall(relayMessage, v.Sender, v.Target, v.Value, v.MessageNonce, v.Message)
-}
-
-func (v *relayMessageEncryptedArgs) packFunctionCall() ([]byte, error) {
-	return packFunctionCall(relayMessageEncrypted, v.Sender, v.Target, v.Value, v.MessageNonce, v.Message)
-}
-
-func (v *finalizeDepositERC20Args) packFunctionCall() ([]byte, error) {
-	return packFunctionCall(finalizeDepositERC20, v.Token, v.L2Token, v.From, v.To, v.Amount, v.L2Data)
-}
-
-func (v *finalizeDepositERC20EncryptedArgs) packFunctionCall() ([]byte, error) {
-	return packFunctionCall(finalizeDepositERC20Encrypted, v.Token, v.L2Token, v.From, v.To, v.Amount, v.L2Data)
-}
-
-// decryptAddressWithKey decrypts the given encrypted address using the specified private key.
-func decryptAddressWithKey(data []byte, privateKey *ecies.PrivateKey) (common.Address, error) {
-	if privateKey == nil {
-		return common.Address{}, errors.New("no decryption key provided")
+// wellFormedCiphertext checks rule 4 itself, so that no library decides how to read the point.
+func wellFormedCiphertext(c []byte) bool {
+	if len(c) != ciphertextLength || c[0] != 0x04 {
+		return false
 	}
-
-	raw, err := ecies.Decrypt(privateKey, data)
-	if err != nil {
-		log.Warn("failed to decrypt address", "data", common.Bytes2Hex(data), "error", err)
-		return common.Address{}, errors.New("decryption failed")
+	x := new(big.Int).SetBytes(c[1:33])
+	y := new(big.Int).SetBytes(c[33:65])
+	if x.Cmp(fieldPrime) >= 0 || y.Cmp(fieldPrime) >= 0 {
+		return false
 	}
-
-	if len(raw) != common.AddressLength {
-		log.Warn("decrypted data is not address", "data", common.Bytes2Hex(data), "plaintext", common.Bytes2Hex(raw))
-		return common.Address{}, errors.New("decryption failed")
-	}
-
-	address := common.BytesToAddress(raw)
-	log.Info("Successfully decrypted address", "address", address)
-	return address, nil
-}
-
-// decryptAddressWithPubKey decrypts the given encrypted address using the private key
-// corresponding to the given compressed public key.
-// Returns ErrMissingPrivateKey if the private key is not configured (operator error).
-// Returns ErrDecryptionFailed if decryption fails or data is invalid (user error).
-func decryptAddressWithPubKey(data []byte, compressedPubKey []byte) (common.Address, error) {
-	privateKey, err := GetKeyByPubKey(compressedPubKey)
-	if err != nil {
-		// Operator error: private key not configured
-		pubKeyHex := common.Bytes2Hex(compressedPubKey)
-		return common.Address{}, fmt.Errorf("%w for public key %s", ErrMissingPrivateKey, pubKeyHex[:16]+"...")
-	}
-
-	// The ephemeral public key must be in the uncompressed form, 0x04 || X || Y. ecies.Decrypt
-	// ignores this byte, but the prover rejects any other prefix: both must reject the same data.
-	if len(data) == 0 || data[0] != 0x04 {
-		return common.Address{}, fmt.Errorf("%w: ephemeral public key is not uncompressed", ErrDecryptionFailed)
-	}
-
-	raw, err := ecies.Decrypt(privateKey, data)
-	if err != nil {
-		// User error: decryption failed (bad data or wrong key)
-		pubKeyHex := common.Bytes2Hex(compressedPubKey)
-		log.Warn("failed to decrypt address", "pubKeyHex", pubKeyHex[:16]+"...", "data", common.Bytes2Hex(data), "error", err)
-		return common.Address{}, fmt.Errorf("%w: %s", ErrDecryptionFailed, err.Error())
-	}
-
-	if len(raw) != common.AddressLength {
-		// User error: decrypted data is not a valid address
-		pubKeyHex := common.Bytes2Hex(compressedPubKey)
-		log.Warn("decrypted data is not address", "pubKeyHex", pubKeyHex[:16]+"...", "data", common.Bytes2Hex(data), "plaintext", common.Bytes2Hex(raw))
-		return common.Address{}, fmt.Errorf("%w: invalid address length %d", ErrDecryptionFailed, len(raw))
-	}
-
-	address := common.BytesToAddress(raw)
-	pubKeyHex := common.Bytes2Hex(compressedPubKey)
-	log.Info("Successfully decrypted address", "pubKeyHex", pubKeyHex[:16]+"...", "address", address)
-	return address, nil
-}
-
-// decryptWithPubKey converts a finalizeDepositERC20EncryptedArgs to finalizeDepositERC20Args by decrypting the To field using the specified public key.
-func (v *finalizeDepositERC20EncryptedArgs) decryptWithPubKey(compressedPubKey []byte) (*finalizeDepositERC20Args, error) {
-	decrypted, err := decryptAddressWithPubKey(v.To, compressedPubKey)
-	if err != nil {
-		return nil, err
-	}
-
-	return &finalizeDepositERC20Args{
-		Token:   v.Token,
-		L2Token: v.L2Token,
-		From:    v.From,
-		To:      decrypted,
-		Amount:  v.Amount,
-		L2Data:  v.L2Data,
-	}, nil
-}
-
-// decryptWithPubKey converts a relayMessageEncryptedArgs to relayMessageArgs by decrypting the Target field using the specified public key.
-func (v relayMessageEncryptedArgs) decryptWithPubKey(compressedPubKey []byte) (relayMessageArgs, error) {
-	decrypted, err := decryptAddressWithPubKey(v.Target, compressedPubKey)
-	if err != nil {
-		return relayMessageArgs{}, err
-	}
-
-	return relayMessageArgs{
-		Sender:       v.Sender,
-		Target:       decrypted,
-		Value:        v.Value,
-		MessageNonce: v.MessageNonce,
-		Message:      v.Message,
-	}, nil
-}
-
-// decryptInnerCallWithPubKey decrypts the inner call of a relayMessageArgs if it is encrypted, using the specified public key.
-func (v *relayMessageArgs) decryptInnerCallWithPubKey(compressedPubKey []byte) error {
-	if len(v.Message) < 4 {
-		return nil
-	}
-
-	selector := v.Message[:4]
-	payload := v.Message[4:]
-
-	switch {
-	// payload is encrypted, we parse and decrypt it
-	case bytes.Equal(selector, BridgeABI.Methods[finalizeDepositERC20Encrypted].ID):
-		var encrypted finalizeDepositERC20EncryptedArgs
-		if err := unpackArguments(finalizeDepositERC20Encrypted, &encrypted, payload); err != nil {
-			return err
-		} else if decrypted, err := encrypted.decryptWithPubKey(compressedPubKey); err != nil {
-			return err
-		} else if v.Message, err = decrypted.packFunctionCall(); err != nil { // overwrite the message with the decrypted call
-			return err
-		} else {
-			return nil
-		}
-
-	// payload is not encrypted or otherwise unknown, nothing to do
-	default:
-		return nil
-	}
-}
-
-// DecryptTxDataWithPubKey decrypts the transaction data using the specified compressed public key.
-// This function supports key rotation by allowing the caller to specify which public key to use.
-// compressedPubKey must be provided (33 bytes) - it identifies which private key to use for decryption.
-func DecryptTxDataWithPubKey(data []byte, compressedPubKey []byte) ([]byte, error) {
-	if len(data) < 4 {
-		return data, nil
-	}
-
-	if compressedPubKey == nil {
-		return nil, fmt.Errorf("compressedPubKey must be provided")
-	}
-
-	// decrypt outer call
-	selector := data[:4]
-	payload := data[4:]
-	var args relayMessageArgs
-
-	switch {
-	// payload is not encrypted, simply unpack it
-	case bytes.Equal(selector, BridgeABI.Methods[relayMessage].ID):
-		if err := unpackArguments(relayMessage, &args, payload); err != nil {
-			return nil, err
-		}
-
-	// payload is encrypted, we parse and decrypt it
-	case bytes.Equal(selector, BridgeABI.Methods[relayMessageEncrypted].ID):
-		var encrypted relayMessageEncryptedArgs
-		if err := unpackArguments(relayMessageEncrypted, &encrypted, payload); err != nil {
-			return nil, err
-		} else if args, err = encrypted.decryptWithPubKey(compressedPubKey); err != nil {
-			return nil, err
-		}
-
-	// payload is unknown, nothing to do
-	default:
-		return data, nil
-	}
-
-	// decrypt inner call
-	if err := args.decryptInnerCallWithPubKey(compressedPubKey); err != nil {
-		return nil, err
-	} else if data, err = args.packFunctionCall(); err != nil { // overwrite the message with the decrypted call
-		return nil, err
-	} else {
-		return data, nil
-	}
+	// y² = x³ + 7 (mod p)
+	lhs := new(big.Int).Exp(y, big.NewInt(2), fieldPrime)
+	rhs := new(big.Int).Exp(x, big.NewInt(3), fieldPrime)
+	rhs.Add(rhs, big.NewInt(7)).Mod(rhs, fieldPrime)
+	return lhs.Cmp(rhs) == 0
 }

@@ -875,6 +875,37 @@ func (api *ScrollAPI) GetL1MessagesInBlock(ctx context.Context, blockNrOrHash rp
 	return txs, nil
 }
 
+// rpcEncryptionKey is an encryption key as this node applies it.
+type rpcEncryptionKey struct {
+	KeyId    hexutil.Uint64 `json:"keyId"`
+	MsgIndex hexutil.Uint64 `json:"msgIndex"`
+	Key      hexutil.Bytes  `json:"key"`
+}
+
+// GetEncryptionKeys returns the validium encryption keys this node has synced from L1, in key
+// order. MsgIndex is the first L1 message queue index that uses the key on this node; for key 0,
+// that is the validium activation index. The list is empty before the first key.
+func (api *ScrollAPI) GetEncryptionKeys(ctx context.Context) ([]rpcEncryptionKey, error) {
+	db := api.eth.ChainDb()
+	latest, ok := rawdb.ReadLatestEncryptionKeyID(db)
+	if !ok {
+		return []rpcEncryptionKey{}, nil
+	}
+	keys := make([]rpcEncryptionKey, 0, latest+1)
+	for id := uint64(0); id <= latest; id++ {
+		key := rawdb.ReadEncryptionKey(db, id)
+		if key == nil {
+			return nil, fmt.Errorf("encryption key %d is missing", id)
+		}
+		keys = append(keys, rpcEncryptionKey{
+			KeyId:    hexutil.Uint64(key.KeyId),
+			MsgIndex: hexutil.Uint64(key.MsgIndex),
+			Key:      key.Key,
+		})
+	}
+	return keys, nil
+}
+
 // GetFirstQueueIndexNotInL2Block returns the first L1 message queue index that is
 // not included in the chain up to and including the provided block.
 func (api *ScrollAPI) GetFirstQueueIndexNotInL2Block(ctx context.Context, hash common.Hash) (queueIndex *uint64, err error) {

@@ -254,8 +254,16 @@ func newWorker(config *Config, chainConfig *params.ChainConfig, engine consensus
 	// Subscribe NewTxsEvent for tx pool
 	worker.txsSub = eth.TxPool().SubscribeNewTxsEvent(worker.txsCh)
 
-	// Subscribe NewL1MsgsEvent from L1Message SyncService
-	worker.l1TxsSub = eth.SyncService().SubscribeNewL1MsgsEvent(worker.l1TxsCh)
+	// Subscribe NewL1MsgsEvent from L1Message SyncService. A node without an L1 endpoint has no
+	// sync service: it receives no L1 messages, so it gets a subscription that never fires.
+	if syncService := eth.SyncService(); syncService != nil {
+		worker.l1TxsSub = syncService.SubscribeNewL1MsgsEvent(worker.l1TxsCh)
+	} else {
+		worker.l1TxsSub = event.NewSubscription(func(quit <-chan struct{}) error {
+			<-quit
+			return nil
+		})
+	}
 
 	// Subscribe events for blockchain
 	worker.chainHeadSub = eth.BlockChain().SubscribeChainHeadEvent(worker.chainHeadCh)

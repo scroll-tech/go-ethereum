@@ -406,6 +406,9 @@ func (w *worker) mainLoop() {
 		}
 	}()
 
+	// missedL1Msgs: an L1 message event arrived while a work was in progress, so it did not
+	// start new work. Only this goroutine reads and writes it.
+	var missedL1Msgs bool
 	var err error
 	for {
 		// check for reorgs first to lower the chances of trying to handle another
@@ -455,6 +458,7 @@ func (w *worker) mainLoop() {
 		case chainHead := <-w.chainHeadCh:
 			idleTimer.UpdateSince(idleStart)
 			if w.isCanonical(chainHead.Block.Header()) {
+				missedL1Msgs = false // the new work collects every pending L1 message
 				_, err = w.tryCommitNewWork(time.Now(), chainHead.Block.Hash(), false, nil)
 			}
 		case <-w.current.deadlineCh():
@@ -465,6 +469,11 @@ func (w *worker) mainLoop() {
 			} else if w.config.AllowEmpty {
 				log.Warn("Committing empty block", "number", w.current.header.Number)
 				_, err = w.commit()
+			} else if missedL1Msgs {
+				// New L1 messages arrived while this work was in progress, after it collected
+				// L1 messages: start new work for them once, instead of going idle.
+				missedL1Msgs = false
+				_, err = w.tryCommitNewWork(time.Now(), w.chain.CurrentHeader().Hash(), false, nil)
 			} else {
 				log.Debug("Empty block, not committing", "number", w.current.header.Number)
 			}
@@ -486,9 +495,12 @@ func (w *worker) mainLoop() {
 			// If we're stuck on an empty block and we received new L1 messages,
 			// simply start a new mining work.
 			if w.current == nil || w.current.deadlineReached {
+				missedL1Msgs = false
 				if _, err := w.tryCommitNewWork(time.Now(), w.chain.CurrentHeader().Hash(), false, nil); err != nil {
 					log.Error("failed to commit new work on L1Message trigger", "ev", ev, "err", err)
 				}
+			} else {
+				missedL1Msgs = true
 			}
 
 		// System stopped

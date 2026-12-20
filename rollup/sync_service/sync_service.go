@@ -305,25 +305,13 @@ func (s *SyncService) fetchMessages() {
 		}
 
 		if len(encryptionKeys) > 0 {
-			// Update metrics
 			encryptionKeysSyncedCounter.Inc(int64(len(encryptionKeys)))
-			if len(encryptionKeys) > 0 {
-				highestKeyId := encryptionKeys[len(encryptionKeys)-1].KeyId
-				encryptionKeysActiveGauge.Update(int64(highestKeyId + 1))
-			}
+			encryptionKeysActiveGauge.Update(int64(encryptionKeys[len(encryptionKeys)-1].KeyId + 1))
 
 			log.Info("Syncing new encryption keys to database",
 				"count", len(encryptionKeys),
 				"fromBlock", from,
 				"toBlock", to)
-
-			// Log each individual key for visibility
-			for _, key := range encryptionKeys {
-				log.Info("Storing encryption key",
-					"keyId", key.KeyId,
-					"msgIndex", key.MsgIndex,
-					"keyLength", len(key.Key))
-			}
 
 			if activation != nil {
 				// Preserve the effective index when a sync range is replayed.
@@ -332,6 +320,12 @@ func (s *SyncService) fetchMessages() {
 				} else {
 					encryptionKeys[activation.keyOffset].MsgIndex = activation.nextIndex
 				}
+			}
+			for _, key := range encryptionKeys {
+				log.Info("Storing encryption key",
+					"keyId", key.KeyId,
+					"msgIndex", key.MsgIndex,
+					"keyLength", len(key.Key))
 			}
 			rawdb.WriteEncryptionKeys(batchWriter, encryptionKeys)
 			checkSequencerKeys(encryptionKeys)

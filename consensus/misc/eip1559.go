@@ -107,8 +107,6 @@ func CalcBaseFee(config *params.ChainConfig, parent *types.Header, parentL1BaseF
 		return big.NewInt(1) // 1 wei - minimal gas price for devnet replaying mainnet txs
 	}
 
-	return big.NewInt(0) // 0 Gwei
-
 	scalar, overhead := ReadL2BaseFeeCoefficients()
 
 	if parent == nil || parent.Number == nil || !config.IsFeynman(currentHeaderTime) {

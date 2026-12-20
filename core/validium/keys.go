@@ -85,7 +85,7 @@ func GetKeyByPubKey(compressedPubKey []byte) (*ecies.PrivateKey, error) {
 	pubKeyHex := common.Bytes2Hex(compressedPubKey)
 	key, exists := sequencerKeys[pubKeyHex]
 	if !exists {
-		return nil, fmt.Errorf("no private key found for public key %s", pubKeyHex[:16]+"...")
+		return nil, fmt.Errorf("no private key found for public key %s", pubKeyHex)
 	}
 
 	return key, nil

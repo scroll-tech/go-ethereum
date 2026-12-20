@@ -233,9 +233,9 @@ func (c *BridgeClient) fetchEncryptionKeysInRange(ctx context.Context, from, to 
 			return nil, nil, fmt.Errorf("invalid NewEncryptionKey event: KeyId = %v, MsgIndex = %v", event.KeyId, event.MsgIndex)
 		}
 
-		// Validate key length: ECIES public keys are 33 bytes (compressed) or 65 bytes (uncompressed)
-		if len(event.Key) != 33 && len(event.Key) != 65 {
-			return nil, nil, fmt.Errorf("invalid encryption key length %d for keyId %d (expected 33 or 65 bytes)", len(event.Key), event.KeyId.Uint64())
+		// The contract registers 33-byte compressed keys only; the key store matches on that form.
+		if len(event.Key) != 33 {
+			return nil, nil, fmt.Errorf("invalid encryption key length %d for keyId %d (expected 33 bytes)", len(event.Key), event.KeyId.Uint64())
 		}
 
 		encKey := types.EncryptionKey{

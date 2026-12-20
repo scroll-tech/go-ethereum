@@ -20,33 +20,27 @@ var (
 	sequencerKeys map[string]*ecies.PrivateKey // Map: compressed pubkey hex → private key
 	lock          sync.RWMutex
 
-	// keysRequired marks a node that must hold every registered key: the sequencer.
-	keysRequired bool
+	keysRequired bool // a sequencer must hold every registered key
 )
 
-// SetKeysRequired marks this node as one that must hold the private key of every encryption key
-// registered on L1 (a sequencer). Set once at startup.
 func SetKeysRequired(required bool) {
 	lock.Lock()
 	defer lock.Unlock()
 	keysRequired = required
 }
 
-// KeysRequired reports whether this node must hold every registered key.
 func KeysRequired() bool {
 	lock.RLock()
 	defer lock.RUnlock()
 	return keysRequired
 }
 
-// KeyCount returns the number of loaded private keys.
 func KeyCount() int {
 	lock.RLock()
 	defer lock.RUnlock()
 	return len(sequencerKeys)
 }
 
-// HasKey reports whether the private key of a compressed public key is loaded.
 func HasKey(compressedPubKey []byte) bool {
 	lock.RLock()
 	defer lock.RUnlock()

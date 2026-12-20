@@ -194,7 +194,6 @@ var (
 		utils.DARecoverySignBlocksFlag,
 		utils.DARecoveryL2EndBlockFlag,
 		utils.DARecoveryProduceBlocksFlag,
-		utils.ValidiumModeFlag,
 		utils.ValidiumSequencerKeys,
 	}
 

@@ -9,7 +9,6 @@ import (
 	"github.com/scroll-tech/go-ethereum/log"
 )
 
-// missingSequencerKeys returns the ids of the keys whose private key is not loaded.
 func missingSequencerKeys(keys []types.EncryptionKey) []uint64 {
 	var missing []uint64
 	for _, k := range keys {
@@ -20,13 +19,11 @@ func missingSequencerKeys(keys []types.EncryptionKey) []uint64 {
 	return missing
 }
 
-// missingKeyIDs holds the registered keys without a private key, for the gauge. Only the sync
-// service's goroutine uses it (Start runs the first check before it starts that goroutine).
+// Used only by the sync service goroutine.
 var missingKeyIDs = map[uint64]struct{}{}
 
-// checkSequencerKeys reports, on a sequencer, every registered key whose private key is not
-// loaded. Without it the sequencer stops including L1 messages at the key's message index (the
-// miner's own check). The node keeps running: L2 transactions continue.
+// checkSequencerKeys reports, on a sequencer, registered keys whose private key is not loaded.
+// The miner stops including L1 messages at such a key; L2 transactions continue.
 func checkSequencerKeys(keys []types.EncryptionKey) {
 	if !validium.KeysRequired() || len(keys) == 0 {
 		return
@@ -44,7 +41,6 @@ func checkSequencerKeys(keys []types.EncryptionKey) {
 	}
 }
 
-// readEncryptionKeys returns every registered key in the database, in key id order.
 func readEncryptionKeys(db ethdb.Reader) []types.EncryptionKey {
 	latest, registered := rawdb.ReadLatestEncryptionKeyID(db)
 	if !registered {
@@ -59,8 +55,6 @@ func readEncryptionKeys(db ethdb.Reader) []types.EncryptionKey {
 	return keys
 }
 
-// logValidiumStatus logs, at startup, whether validium is active (a key is registered on L1),
-// the latest key, and the keys this node holds.
 func logValidiumStatus(keys []types.EncryptionKey) {
 	if len(keys) == 0 {
 		log.Info("Validium inactive: no encryption key registered on L1",

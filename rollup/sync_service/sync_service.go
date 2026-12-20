@@ -24,7 +24,7 @@ const (
 	DefaultFetchBlockRange = uint64(100)
 
 	// DefaultPollInterval is the frequency at which we query for new L1 messages.
-	DefaultPollInterval = time.Second * 1
+	DefaultPollInterval = time.Second * 10
 
 	// LogProgressInterval is the frequency at which we log progress.
 	LogProgressInterval = time.Second * 10
@@ -43,8 +43,7 @@ var (
 	l1MessageTotalCounter       = metrics.NewRegisteredCounter("rollup/l1/message", nil)
 	encryptionKeysSyncedCounter = metrics.NewRegisteredCounter("rollup/encryption_keys/synced", nil)
 	encryptionKeysActiveGauge   = metrics.NewRegisteredGauge("rollup/encryption_keys/active", nil)
-	// encryptionKeysMissingGauge counts registered keys whose private key a sequencer lacks.
-	encryptionKeysMissingGauge = metrics.NewRegisteredGauge("rollup/encryption_keys/missing", nil)
+	encryptionKeysMissingGauge  = metrics.NewRegisteredGauge("rollup/encryption_keys/missing", nil)
 )
 
 // SyncService collects all L1 messages and stores them in a local database.

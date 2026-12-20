@@ -14,7 +14,7 @@ import (
 func runValidium(t *testing.T, args ...string) {
 	t.Helper()
 	app := cli.NewApp()
-	app.Flags = []cli.Flag{ValidiumModeFlag, ValidiumSequencerKeys, MiningEnabledFlag}
+	app.Flags = []cli.Flag{ValidiumSequencerKeys, MiningEnabledFlag}
 	app.Action = func(ctx *cli.Context) error {
 		setValidium(ctx, &ethconfig.Config{})
 		return nil
@@ -24,7 +24,7 @@ func runValidium(t *testing.T, args ...string) {
 	}
 }
 
-func TestValidiumKeysFromEnvironment(t *testing.T) {
+func TestValidiumKeys(t *testing.T) {
 	key, err := ecies.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
@@ -34,20 +34,18 @@ func TestValidiumKeysFromEnvironment(t *testing.T) {
 		validium.SetKeysRequired(false)
 	})
 
-	// a follower: no keys, no --validium, nothing required
+	// a follower: no keys, nothing required
 	validium.SetSequencerKeys(nil)
 	runValidium(t)
 	if validium.KeysRequired() || validium.HasKey(key.PublicKey.Bytes(true)) {
 		t.Fatal("a node without keys or --mine requires or holds keys")
 	}
 
-	// a sequencer: keys from the environment, without --validium
-	t.Setenv(ValidiumSequencerKeys.EnvVar, key.Hex())
-	runValidium(t, "--mine")
+	runValidium(t, "--mine", "--validium.sequencerkeys", key.Hex())
 	if !validium.KeysRequired() {
 		t.Fatal("a mining node does not require keys")
 	}
 	if !validium.HasKey(key.PublicKey.Bytes(true)) {
-		t.Fatal("the key from the environment is not loaded")
+		t.Fatal("the configured key is not loaded")
 	}
 }

@@ -142,7 +142,9 @@ func (s *SyncService) Start() {
 
 	// wait for initial sync before starting node
 	log.Info("Starting L1 message sync service", "latestProcessedBlock", s.latestProcessedBlock)
-	checkSequencerKeys(readEncryptionKeys(s.db))
+	registered := readEncryptionKeys(s.db)
+	logValidiumStatus(registered)
+	checkSequencerKeys(registered)
 
 	// block node startup during initial sync and print some helpful logs
 	latestConfirmed, err := s.client.getLatestConfirmedBlockNumber(s.ctx)

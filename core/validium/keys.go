@@ -39,6 +39,13 @@ func KeysRequired() bool {
 	return keysRequired
 }
 
+// KeyCount returns the number of loaded private keys.
+func KeyCount() int {
+	lock.RLock()
+	defer lock.RUnlock()
+	return len(sequencerKeys)
+}
+
 // HasKey reports whether the private key of a compressed public key is loaded.
 func HasKey(compressedPubKey []byte) bool {
 	lock.RLock()
@@ -64,7 +71,7 @@ func SetSequencerKeys(keys []*ecies.PrivateKey) {
 		compressedPubKey := key.PublicKey.Bytes(true)
 		pubKeyHex := common.Bytes2Hex(compressedPubKey)
 		sequencerKeys[pubKeyHex] = key
-		log.Info("Sequencer key configured", "index", i, "pubKeyHex", pubKeyHex[:16]+"...")
+		log.Info("Sequencer key configured", "index", i, "publicKey", pubKeyHex)
 	}
 	log.Info("Sequencer keys configured", "count", len(sequencerKeys))
 }

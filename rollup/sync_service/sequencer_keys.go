@@ -58,3 +58,19 @@ func readEncryptionKeys(db ethdb.Reader) []types.EncryptionKey {
 	}
 	return keys
 }
+
+// logValidiumStatus logs, at startup, whether validium is active (a key is registered on L1),
+// the latest key, and the keys this node holds.
+func logValidiumStatus(keys []types.EncryptionKey) {
+	if len(keys) == 0 {
+		log.Info("Validium inactive: no encryption key registered on L1",
+			"keysLoaded", validium.KeyCount(), "keysRequired", validium.KeysRequired())
+		return
+	}
+	latest := keys[len(keys)-1]
+	log.Info("Validium active",
+		"fromQueueIndex", keys[0].MsgIndex,
+		"latestKeyId", latest.KeyId, "latestKeyFromQueueIndex", latest.MsgIndex,
+		"latestPublicKey", common.Bytes2Hex(latest.Key), "latestKeyHeld", validium.HasKey(latest.Key),
+		"keysLoaded", validium.KeyCount(), "keysRequired", validium.KeysRequired())
+}

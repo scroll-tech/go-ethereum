@@ -734,6 +734,17 @@ type L1Config struct {
 	NumL1MessagesPerBlock           uint64         `json:"numL1MessagesPerBlock,string,omitempty"`
 	ScrollChainAddress              common.Address `json:"scrollChainAddress,omitempty"`
 	L2SystemConfigAddress           common.Address `json:"l2SystemConfigAddress,omitempty"`
+	// StartQueueIndex is the first L1 message queue index that this chain includes. It is 0
+	// except for a devnet whose L2 genesis continues an L1 queue that already holds messages.
+	StartQueueIndex uint64 `json:"startQueueIndex,string,omitempty"`
+}
+
+// GenesisQueueIndex returns the first L1 message queue index not included at genesis.
+func (c *ChainConfig) GenesisQueueIndex() uint64 {
+	if c == nil || c.Scroll.L1Config == nil {
+		return 0
+	}
+	return c.Scroll.L1Config.StartQueueIndex
 }
 
 func (c *L1Config) String() string {

@@ -49,6 +49,7 @@ import (
 	"github.com/scroll-tech/go-ethereum/consensus/ethash"
 	"github.com/scroll-tech/go-ethereum/core"
 	"github.com/scroll-tech/go-ethereum/core/rawdb"
+	"github.com/scroll-tech/go-ethereum/core/validium"
 	"github.com/scroll-tech/go-ethereum/core/vm"
 	"github.com/scroll-tech/go-ethereum/crypto"
 	"github.com/scroll-tech/go-ethereum/eth"
@@ -76,6 +77,8 @@ import (
 	"github.com/scroll-tech/go-ethereum/params"
 	"github.com/scroll-tech/go-ethereum/rollup/tracing"
 	"github.com/scroll-tech/go-ethereum/rpc"
+
+	ecies "github.com/scroll-tech/ecies-go/v2"
 )
 
 func init() {
@@ -974,6 +977,12 @@ var (
 		Name:  "da.recovery.produceblocks",
 		Usage: "Produce unsigned blocks after L1 recovery for permissionless batch submission",
 	}
+
+	// Validium settings
+	ValidiumSequencerKeys = cli.StringFlag{
+		Name:  "validium.sequencerkeys",
+		Usage: "Validium sequencer decryption keys (comma-separated hex)",
+	}
 )
 
 // MakeDataDir retrieves the currently requested data directory, terminating
@@ -1761,6 +1770,36 @@ func setDA(ctx *cli.Context, cfg *ethconfig.Config) {
 	}
 }
 
+func setValidium(ctx *cli.Context, cfg *ethconfig.Config) {
+	validium.SetKeysRequired(ctx.Bool(MiningEnabledFlag.Name))
+
+	keysStr := ctx.String(ValidiumSequencerKeys.Name)
+	if strings.TrimSpace(keysStr) == "" {
+		return
+	}
+	keyStrings := strings.Split(keysStr, ",")
+
+	keys := make([]*ecies.PrivateKey, 0, len(keyStrings))
+	for i, hexKey := range keyStrings {
+		trimmed := strings.TrimSpace(hexKey)
+		if trimmed == "" {
+			continue // Skip empty entries
+		}
+		key, err := ecies.NewPrivateKeyFromHex(trimmed)
+		if err != nil {
+			Fatalf("error while parsing sequencer key %d: %v", i, err)
+		}
+		keys = append(keys, key)
+	}
+
+	if len(keys) == 0 {
+		Fatalf("no valid sequencer keys provided")
+	}
+
+	validium.SetSequencerKeys(keys)
+	log.Info("Configured sequencer keys", "keyCount", len(keys))
+}
+
 func setMaxBlockRange(ctx *cli.Context, cfg *ethconfig.Config) {
 	if ctx.GlobalIsSet(MaxBlockRangeFlag.Name) {
 		cfg.MaxBlockRange = ctx.GlobalInt64(MaxBlockRangeFlag.Name)
@@ -1837,6 +1876,7 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
 	setCircuitCapacityCheck(ctx, cfg)
 	setEnableRollupVerify(ctx, cfg)
 	setDA(ctx, cfg)
+	setValidium(ctx, cfg)
 	setMaxBlockRange(ctx, cfg)
 	if ctx.GlobalIsSet(ShadowforkPeersFlag.Name) {
 		cfg.ShadowForkPeerIDs = ctx.GlobalStringSlice(ShadowforkPeersFlag.Name)
@@ -2160,6 +2200,7 @@ func RegisterEthService(stack *node.Node, cfg *ethconfig.Config) (ethapi.Backend
 	if err != nil {
 		Fatalf("Failed to register the Ethereum service: %v", err)
 	}
+
 	if cfg.LightServ > 0 {
 		_, err := les.NewLesServer(stack, backend, cfg)
 		if err != nil {

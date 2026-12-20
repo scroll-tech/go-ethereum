@@ -35,7 +35,9 @@ import (
 	"github.com/scroll-tech/go-ethereum/core/rawdb"
 	"github.com/scroll-tech/go-ethereum/core/state"
 	"github.com/scroll-tech/go-ethereum/core/types"
+	"github.com/scroll-tech/go-ethereum/core/validium"
 	"github.com/scroll-tech/go-ethereum/core/vm"
+	"github.com/scroll-tech/go-ethereum/ethdb"
 	"github.com/scroll-tech/go-ethereum/event"
 	"github.com/scroll-tech/go-ethereum/log"
 	"github.com/scroll-tech/go-ethereum/metrics"
@@ -77,6 +79,49 @@ var (
 	missingRCOnRestartCounter = metrics.NewRegisteredCounter("miner/missing_rc_on_restart", nil)
 	missingAncestorRCCounter  = metrics.NewRegisteredCounter("miner/missing_ancestor_rc", nil)
 )
+
+// selectEncryptionKeyFromDB queries the database to find the appropriate encryption key
+// for the given L1 message queue index. It finds the key with the highest msgIndex <= queueIndex.
+//
+// This matches the on-chain algorithm in ScrollChainValidium._getEncryptionKey (lines 432-445).
+//
+// IMPORTANT: Key selection is based on L1 message queueIndex vs encryption key msgIndex,
+// NOT on keyId. The keyId is only used as a database index to iterate through stored keys.
+// The actual key is selected by comparing EncryptionKey.MsgIndex with queueIndex.
+//
+// Optimization: Loop backwards from highest key since we're usually processing recent messages
+// with the latest key. In most cases, the latest key is the correct one.
+//
+// Returns nil before the first registration applies. A missing registered key returns an error.
+func selectEncryptionKeyFromDB(db ethdb.Reader, queueIndex uint64) ([]byte, error) {
+	highestKeyId, registered := rawdb.ReadLatestEncryptionKeyID(db)
+	if !registered {
+		return nil, nil
+	}
+
+	// Find the key with highest msgIndex <= queueIndex
+	// Loop backwards: most messages use the latest key, so we'll find it immediately
+	for keyId := highestKeyId; ; keyId-- {
+		encKey := rawdb.ReadEncryptionKey(db, keyId)
+		if encKey == nil {
+			return nil, fmt.Errorf("missing encryption key in database: keyId %d", keyId)
+		}
+
+		// Selection based on msgIndex vs queueIndex (keyId is just for DB access)
+		if encKey.MsgIndex <= queueIndex {
+			// Found it! This is the most recent key valid for this message
+			return encKey.Key, nil
+		}
+
+		// Break at keyId 0 (can't use keyId >= 0 in loop condition with unsigned)
+		if keyId == 0 {
+			break
+		}
+	}
+
+	// No key found - all keys start after this message
+	return nil, nil
+}
 
 // prioritizedTransaction represents a single transaction that
 // should be processed as the first transaction in the next block.
@@ -135,6 +180,8 @@ type worker struct {
 	mux          *event.TypeMux
 	txsCh        chan core.NewTxsEvent
 	txsSub       event.Subscription
+	l1TxsCh      chan core.NewL1MsgsEvent
+	l1TxsSub     event.Subscription
 	chainHeadCh  chan core.ChainHeadEvent
 	chainHeadSub event.Subscription
 
@@ -190,6 +237,7 @@ func newWorker(config *Config, chainConfig *params.ChainConfig, engine consensus
 		chain:        eth.BlockChain(),
 		isLocalBlock: isLocalBlock,
 		txsCh:        make(chan core.NewTxsEvent, txChanSize),
+		l1TxsCh:      make(chan core.NewL1MsgsEvent, txChanSize),
 		chainHeadCh:  make(chan core.ChainHeadEvent, chainHeadChanSize),
 		exitCh:       make(chan struct{}),
 		startCh:      make(chan struct{}, 1),
@@ -205,6 +253,17 @@ func newWorker(config *Config, chainConfig *params.ChainConfig, engine consensus
 
 	// Subscribe NewTxsEvent for tx pool
 	worker.txsSub = eth.TxPool().SubscribeNewTxsEvent(worker.txsCh)
+
+	// Subscribe NewL1MsgsEvent from L1Message SyncService. A node without an L1 endpoint has no
+	// sync service: it receives no L1 messages, so it gets a subscription that never fires.
+	if syncService := eth.SyncService(); syncService != nil {
+		worker.l1TxsSub = syncService.SubscribeNewL1MsgsEvent(worker.l1TxsCh)
+	} else {
+		worker.l1TxsSub = event.NewSubscription(func(quit <-chan struct{}) error {
+			<-quit
+			return nil
+		})
+	}
 
 	// Subscribe events for blockchain
 	worker.chainHeadSub = eth.BlockChain().SubscribeChainHeadEvent(worker.chainHeadCh)
@@ -335,6 +394,7 @@ func (w *worker) mainLoop() {
 	defer w.wg.Done()
 	defer w.asyncChecker.Wait()
 	defer w.txsSub.Unsubscribe()
+	defer w.l1TxsSub.Unsubscribe()
 	defer w.chainHeadSub.Unsubscribe()
 	defer func() {
 		// training wheels on
@@ -346,6 +406,9 @@ func (w *worker) mainLoop() {
 		}
 	}()
 
+	// missedL1Msgs: an L1 message event arrived while a work was in progress, so it did not
+	// start new work. Only this goroutine reads and writes it.
+	var missedL1Msgs bool
 	var err error
 	for {
 		// check for reorgs first to lower the chances of trying to handle another
@@ -395,6 +458,7 @@ func (w *worker) mainLoop() {
 		case chainHead := <-w.chainHeadCh:
 			idleTimer.UpdateSince(idleStart)
 			if w.isCanonical(chainHead.Block.Header()) {
+				missedL1Msgs = false // the new work collects every pending L1 message
 				_, err = w.tryCommitNewWork(time.Now(), chainHead.Block.Hash(), false, nil)
 			}
 		case <-w.current.deadlineCh():
@@ -405,6 +469,13 @@ func (w *worker) mainLoop() {
 			} else if w.config.AllowEmpty {
 				log.Warn("Committing empty block", "number", w.current.header.Number)
 				_, err = w.commit()
+			} else if missedL1Msgs {
+				// New L1 messages arrived while this work was in progress, after it collected
+				// L1 messages: start new work for them once, instead of going idle.
+				missedL1Msgs = false
+				_, err = w.tryCommitNewWork(time.Now(), w.chain.CurrentHeader().Hash(), false, nil)
+			} else {
+				log.Debug("Empty block, not committing", "number", w.current.header.Number)
 			}
 		case ev := <-w.txsCh:
 			idleTimer.UpdateSince(idleStart)
@@ -420,11 +491,24 @@ func (w *worker) mainLoop() {
 				}
 			}
 			atomic.AddInt32(&w.newTxs, int32(len(ev.Txs)))
+		case ev := <-w.l1TxsCh:
+			// If we're stuck on an empty block and we received new L1 messages,
+			// simply start a new mining work.
+			if w.current == nil || w.current.deadlineReached {
+				missedL1Msgs = false
+				if _, err := w.tryCommitNewWork(time.Now(), w.chain.CurrentHeader().Hash(), false, nil); err != nil {
+					log.Error("failed to commit new work on L1Message trigger", "ev", ev, "err", err)
+				}
+			} else {
+				missedL1Msgs = true
+			}
 
 		// System stopped
 		case <-w.exitCh:
 			return
 		case <-w.txsSub.Err():
+			return
+		case <-w.l1TxsSub.Err():
 			return
 		case <-w.chainHeadSub.Err():
 			return
@@ -452,15 +536,66 @@ func (w *worker) updateSnapshot() {
 // collectPendingL1Messages reads pending L1 messages from the database.
 // It returns a list of L1 messages that can be included in the block. Depending on the current
 // block time, it reads L1 messages from either L1MessageQueueV1 or L1MessageQueueV2.
+//
+// IMPORTANT: This function enforces key rotation boundaries. When a key rotation is detected
+// (i.e., the next message uses a different encryption key), it stops collecting messages and
+// returns only those encrypted with the same key. This ensures:
+//   1. Each block contains messages encrypted with a single key
+//   2. Key rotations define natural block boundaries
+//   3. Sequencer behavior aligns with rollup-relayer batch boundary enforcement
+//   4. No consensus divergence between sequencer and prover
 func (w *worker) collectPendingL1Messages(startIndex uint64) []types.L1MessageTx {
 	maxCount := w.chainConfig.Scroll.L1Config.NumL1MessagesPerBlock
 
-	// If we are on EuclidV2, we need to read L1 messages from L1MessageQueueV2.
+	// Fetch all available messages up to maxCount
+	var allMessages []types.L1MessageTx
 	if w.chainConfig.IsEuclidV2(w.current.header.Time) {
-		return rawdb.ReadL1MessagesV2From(w.eth.ChainDb(), startIndex, maxCount)
+		allMessages = rawdb.ReadL1MessagesV2From(w.eth.ChainDb(), startIndex, maxCount)
+	} else {
+		allMessages = rawdb.ReadL1MessagesV1From(w.eth.ChainDb(), startIndex, maxCount)
 	}
 
-	return rawdb.ReadL1MessagesV1From(w.eth.ChainDb(), startIndex, maxCount)
+	if len(allMessages) == 0 {
+		return allMessages
+	}
+
+	// Check for key rotation boundary: all messages in block must use same encryption key.
+	// The rollup-relayer cannot break up blocks, so the sequencer must stop collecting messages
+	// at key rotation boundaries to ensure each block contains messages with a single key.
+	//
+	// Optimization: Find the next key rotation boundary by scanning the DB encryption keys,
+	// then stop message collection before reaching that boundary. This is more efficient than
+	// querying the encryption key for every message.
+
+	db := w.eth.ChainDb()
+	nextRotationIndex, err := rawdb.NextEncryptionKeyBoundary(db, startIndex)
+	if err != nil {
+		log.Warn("Failed to find next key rotation boundary, skipping L1 messages for this block",
+			"startIndex", startIndex, "err", err)
+		return nil
+	}
+
+	// If no rotation boundary found (maxUint64), include all messages
+	if nextRotationIndex == ^uint64(0) {
+		return allMessages
+	}
+
+	// Scan messages and stop if we reach the rotation boundary
+	for i := 0; i < len(allMessages); i++ {
+		queueIndex := allMessages[i].QueueIndex
+
+		// If this message is at or after the rotation boundary, stop here
+		if queueIndex >= nextRotationIndex {
+			log.Info("Key rotation boundary detected, stopping L1 message collection",
+				"firstIndex", startIndex,
+				"rotationIndex", nextRotationIndex,
+				"messagesIncluded", i)
+			return allMessages[:i]
+		}
+	}
+
+	// No rotation boundary encountered in this batch, include all messages
+	return allMessages
 }
 
 // newWork
@@ -684,6 +819,41 @@ func (w *worker) processTxPool() (bool, error) {
 	}
 
 	if w.chainConfig.Scroll.ShouldIncludeL1Messages() && len(l1Messages) > 0 {
+		// Apply the validium rewrite rules with the key in force at each message's queue index.
+		// A message that the rules leave unchanged is included as queued. A message that passes
+		// rules 1-4 while its private key is missing is an operator error: stop including L1
+		// messages, and continue the block with L2 transactions.
+		for i := range l1Messages {
+			queueIndex := l1Messages[i].QueueIndex
+
+			pubKey, err := selectEncryptionKeyFromDB(w.eth.ChainDb(), queueIndex)
+			if err != nil {
+				log.Error("Failed to select encryption key, stopping L1 message inclusion", "queueIndex", queueIndex, "err", err)
+				l1Messages = l1Messages[:i]
+				break
+			}
+
+			// Before the first key, every message passes unchanged.
+			if pubKey == nil {
+				continue
+			}
+
+			data, reason, err := validium.RewriteL1Message(&l1Messages[i], pubKey)
+			if errors.Is(err, validium.ErrMissingPrivateKey) {
+				log.Error("Missing private key for L1 message decryption, stopping L1 message inclusion", "queueIndex", queueIndex, "error", err)
+				l1Messages = l1Messages[:i]
+				break
+			}
+			if reason != validium.ReasonNone {
+				log.Info("L1 message not rewritten, including as queued", "queueIndex", queueIndex, "reason", reason)
+				continue
+			}
+			prevHash := types.NewTx(&l1Messages[i]).Hash().Hex()
+			l1Messages[i].Data = data
+			newHash := types.NewTx(&l1Messages[i]).Hash().Hex()
+			log.Info("Rewrote encrypted L1 message", "queueIndex", queueIndex, "prevHash", prevHash, "newHash", newHash)
+		}
+
 		log.Trace("Processing L1 messages for inclusion", "count", len(l1Messages))
 		txs, err := types.NewL1MessagesByQueueIndex(l1Messages)
 		if err != nil {

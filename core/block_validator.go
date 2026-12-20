@@ -135,6 +135,13 @@ func (v *BlockValidator) ValidateL1Messages(block *types.Block) error {
 	// From EuclidV2 onwards there can't be any skipped L1 messages, and we use a different L1MessageQueueV2.
 	if v.config.IsEuclidV2(block.Time()) {
 		it := rawdb.IterateL1MessagesV2From(v.bc.db, queueIndex)
+		defer it.Release()
+		boundary, err := rawdb.NextEncryptionKeyBoundary(v.bc.db, queueIndex)
+		if err != nil {
+			log.Error("Cannot determine the next encryption key boundary", "queueIndex", queueIndex, "err", err)
+			return consensus.ErrMissingL1MessageData
+		}
+		firstKey := rawdb.ReadEncryptionKey(v.bc.db, 0)
 		for _, tx := range block.Transactions() {
 			if !tx.IsL1MessageTx() {
 				L1SectionOver = true
@@ -152,20 +159,22 @@ func (v *BlockValidator) ValidateL1Messages(block *types.Block) error {
 				return consensus.ErrInvalidL1MessageOrder
 			}
 
-			if exists := it.Next(); !exists {
+			if !it.Next() {
 				if err := it.Error(); err != nil {
-					log.Error("Unexpected DB error in ValidateL1Messages", "err", err, "queueIndex", txQueueIndex)
+					log.Error("Failed to read queued L1 message", "queueIndex", queueIndex, "err", err)
 				}
-				// the message in this block is not available in our local db.
-				// we'll reprocess this block at a later time.
 				return consensus.ErrMissingL1MessageData
 			}
+			if queueIndex == boundary {
+				return fmt.Errorf("L1 messages cross a key rotation at queue index %d", boundary)
+			}
 
-			// check that the L1 message in the block is the same that we collected from L1
 			msg := it.L1Message()
-			expectedHash := types.NewTx(&msg).Hash()
-
-			if tx.Hash() != expectedHash {
+			if firstKey != nil && queueIndex >= firstKey.MsgIndex {
+				// Followers can verify every field except the rewritten calldata.
+				msg.Data = tx.Data()
+			}
+			if tx.Hash() != types.NewTx(&msg).Hash() {
 				return consensus.ErrUnknownL1Message
 			}
 

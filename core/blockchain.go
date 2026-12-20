@@ -327,7 +327,7 @@ func NewBlockChain(db ethdb.Database, cacheConfig *CacheConfig, chainConfig *par
 	}
 
 	// initialize L1 message index for genesis block
-	rawdb.WriteFirstQueueIndexNotInL2Block(db, bc.genesisBlock.Hash(), 0)
+	rawdb.WriteFirstQueueIndexNotInL2Block(db, bc.genesisBlock.Hash(), chainConfig.GenesisQueueIndex())
 
 	var nilBlock *types.Block
 	bc.currentBlock.Store(nilBlock)
@@ -754,7 +754,7 @@ func (bc *BlockChain) ResetWithGenesisBlock(genesis *types.Block) error {
 	batch := bc.db.NewBatch()
 	rawdb.WriteTd(batch, genesis.Hash(), genesis.NumberU64(), genesis.Difficulty())
 	rawdb.WriteBlock(batch, genesis)
-	rawdb.WriteFirstQueueIndexNotInL2Block(batch, genesis.Hash(), 0)
+	rawdb.WriteFirstQueueIndexNotInL2Block(batch, genesis.Hash(), bc.chainConfig.GenesisQueueIndex())
 	if err := batch.Write(); err != nil {
 		log.Crit("Failed to write genesis block", "err", err)
 	}

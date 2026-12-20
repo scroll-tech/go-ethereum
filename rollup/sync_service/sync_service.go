@@ -40,7 +40,10 @@ const (
 )
 
 var (
-	l1MessageTotalCounter = metrics.NewRegisteredCounter("rollup/l1/message", nil)
+	l1MessageTotalCounter       = metrics.NewRegisteredCounter("rollup/l1/message", nil)
+	encryptionKeysSyncedCounter = metrics.NewRegisteredCounter("rollup/encryption_keys/synced", nil)
+	encryptionKeysActiveGauge   = metrics.NewRegisteredGauge("rollup/encryption_keys/active", nil)
+	encryptionKeysMissingGauge  = metrics.NewRegisteredGauge("rollup/encryption_keys/missing", nil)
 )
 
 // SyncService collects all L1 messages and stores them in a local database.
@@ -68,9 +71,16 @@ func NewSyncService(ctx context.Context, genesisConfig *params.ChainConfig, node
 		return nil, fmt.Errorf("missing L1 config in genesis")
 	}
 
-	client, err := newBridgeClient(ctx, l1Client, genesisConfig.Scroll.L1Config.L1ChainId, nodeConfig.L1Confirmations, genesisConfig.Scroll.L1Config.L1MessageQueueAddress, !nodeConfig.L1DisableMessageQueueV2, genesisConfig.Scroll.L1Config.L1MessageQueueV2Address)
+	client, err := newBridgeClient(ctx, l1Client, genesisConfig.Scroll.L1Config.L1ChainId, nodeConfig.L1Confirmations, genesisConfig.Scroll.L1Config.L1MessageQueueAddress, !nodeConfig.L1DisableMessageQueueV2, genesisConfig.Scroll.L1Config.L1MessageQueueV2Address, genesisConfig.Scroll.L1Config.ScrollChainAddress)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize bridge client: %w", err)
+	}
+
+	// A chain that starts at queue index N expects message N first.
+	if start := genesisConfig.GenesisQueueIndex(); start > 0 &&
+		rawdb.ReadHighestSyncedQueueIndex(db) == 0 && len(rawdb.ReadL1MessageRLP(db, 0)) == 0 {
+		rawdb.WriteHighestSyncedQueueIndex(db, start-1)
+		log.Info("L1 message sync starts at a configured queue index", "startQueueIndex", start)
 	}
 
 	// assume deployment block has 0 messages
@@ -131,6 +141,9 @@ func (s *SyncService) Start() {
 
 	// wait for initial sync before starting node
 	log.Info("Starting L1 message sync service", "latestProcessedBlock", s.latestProcessedBlock)
+	registered := readEncryptionKeys(s.db)
+	logValidiumStatus(registered)
+	checkSequencerKeys(registered)
 
 	// block node startup during initial sync and print some helpful logs
 	latestConfirmed, err := s.client.getLatestConfirmedBlockNumber(s.ctx)
@@ -206,6 +219,10 @@ func (s *SyncService) fetchMessages() {
 
 	// keep track of next queue index we're expecting to see
 	queueIndex := rawdb.ReadHighestSyncedQueueIndex(s.db)
+	var nextIndex uint64
+	if queueIndex != 0 || len(rawdb.ReadL1MessageRLP(s.db, 0)) != 0 {
+		nextIndex = queueIndex + 1
+	}
 
 	// read start index of very first L1MessageV2 from database
 	l1MessageV2StartIndex := rawdb.ReadL1MessageV2StartIndex(s.db)
@@ -262,8 +279,22 @@ func (s *SyncService) fetchMessages() {
 			to = latestConfirmed
 		}
 
+		// Fetch encryption keys in the same block range (atomic with L1 messages)
+		encryptionKeys, activation, err := s.client.fetchEncryptionKeysInRange(s.ctx, from, to)
+		if err != nil {
+			// flush pending writes to database
+			if from > 0 {
+				flush(from - 1)
+			}
+			log.Warn("Failed to fetch encryption keys in range", "fromBlock", from, "toBlock", to, "err", err)
+			return
+		}
+
+		if activation != nil {
+			activation.nextIndex = nextIndex
+		}
 		queryL1MessagesV1 := l1MessageV2StartIndex == nil
-		msgsV1, msgsV2, err := s.client.fetchMessagesInRange(s.ctx, from, to, queryL1MessagesV1)
+		msgsV1, msgsV2, err := s.client.fetchMessagesInRange(s.ctx, from, to, queryL1MessagesV1, activation)
 		if err != nil {
 			// flush pending writes to database
 			if from > 0 {
@@ -271,6 +302,33 @@ func (s *SyncService) fetchMessages() {
 			}
 			log.Warn("Failed to fetch L1 messages in range", "fromBlock", from, "toBlock", to, "err", err)
 			return
+		}
+
+		if len(encryptionKeys) > 0 {
+			encryptionKeysSyncedCounter.Inc(int64(len(encryptionKeys)))
+			encryptionKeysActiveGauge.Update(int64(encryptionKeys[len(encryptionKeys)-1].KeyId + 1))
+
+			log.Info("Syncing new encryption keys to database",
+				"count", len(encryptionKeys),
+				"fromBlock", from,
+				"toBlock", to)
+
+			if activation != nil {
+				// Preserve the effective index when a sync range is replayed.
+				if stored := rawdb.ReadEncryptionKey(s.db, 0); stored != nil {
+					encryptionKeys[activation.keyOffset].MsgIndex = stored.MsgIndex
+				} else {
+					encryptionKeys[activation.keyOffset].MsgIndex = activation.nextIndex
+				}
+			}
+			for _, key := range encryptionKeys {
+				log.Info("Storing encryption key",
+					"keyId", key.KeyId,
+					"msgIndex", key.MsgIndex,
+					"keyLength", len(key.Key))
+			}
+			rawdb.WriteEncryptionKeys(batchWriter, encryptionKeys)
+			checkSequencerKeys(encryptionKeys)
 		}
 
 		// write start index of very first L1MessageV2 to database. This is true only once.
@@ -322,6 +380,7 @@ func (s *SyncService) fetchMessages() {
 
 			// store message to database (collected in memory and flushed periodically)
 			rawdb.WriteL1Message(batchWriter, msg)
+			nextIndex = msg.QueueIndex + 1
 			numMsgsCollected++
 		}
 

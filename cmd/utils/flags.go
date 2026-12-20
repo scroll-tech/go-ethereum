@@ -981,12 +981,13 @@ var (
 	// Validium settings
 	ValidiumModeFlag = cli.BoolFlag{
 		Name:  "validium",
-		Usage: "Enable Validium mode",
+		Usage: "Deprecated, no effect: validium mode starts at the first encryption key registered on L1",
 	}
 
 	ValidiumSequencerKeys = cli.StringFlag{
-		Name:  "validium.sequencerkeys",
-		Usage: "Validium sequencer decryption keys (comma-separated hex, keyId 0,1,2,...)",
+		Name:   "validium.sequencerkeys",
+		Usage:  "Validium sequencer decryption keys (comma-separated hex). Prefer the environment variable: a command-line value shows in the process list",
+		EnvVar: "L2GETH_VALIDIUM_SEQUENCER_KEYS",
 	}
 )
 
@@ -1776,18 +1777,19 @@ func setDA(ctx *cli.Context, cfg *ethconfig.Config) {
 }
 
 func setValidium(ctx *cli.Context, cfg *ethconfig.Config) {
-	if !ctx.IsSet(ValidiumModeFlag.Name) {
+	if ctx.IsSet(ValidiumModeFlag.Name) {
+		log.Warn("The --validium flag is deprecated and has no effect: validium mode starts at the first encryption key registered on L1")
+	}
+
+	// A sequencer must hold the private key of every registered encryption key. The sync service
+	// checks each key against the loaded ones (see validium.KeysRequired).
+	validium.SetKeysRequired(ctx.Bool(MiningEnabledFlag.Name))
+
+	// Comma-separated, for key rotation. From the flag or its environment variable.
+	keysStr := ctx.String(ValidiumSequencerKeys.Name)
+	if strings.TrimSpace(keysStr) == "" {
 		return
 	}
-
-	// validium mode is enabled
-
-	if !ctx.IsSet(ValidiumSequencerKeys.Name) {
-		Fatalf("No sequencer decryption keys configured in validium mode")
-	}
-
-	// parse decryption keys (comma-separated for key rotation support)
-	keysStr := ctx.String(ValidiumSequencerKeys.Name)
 	keyStrings := strings.Split(keysStr, ",")
 
 	keys := make([]*ecies.PrivateKey, 0, len(keyStrings))

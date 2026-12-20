@@ -43,6 +43,8 @@ var (
 	l1MessageTotalCounter       = metrics.NewRegisteredCounter("rollup/l1/message", nil)
 	encryptionKeysSyncedCounter = metrics.NewRegisteredCounter("rollup/encryption_keys/synced", nil)
 	encryptionKeysActiveGauge   = metrics.NewRegisteredGauge("rollup/encryption_keys/active", nil)
+	// encryptionKeysMissingGauge counts registered keys whose private key a sequencer lacks.
+	encryptionKeysMissingGauge = metrics.NewRegisteredGauge("rollup/encryption_keys/missing", nil)
 )
 
 // SyncService collects all L1 messages and stores them in a local database.
@@ -140,6 +142,7 @@ func (s *SyncService) Start() {
 
 	// wait for initial sync before starting node
 	log.Info("Starting L1 message sync service", "latestProcessedBlock", s.latestProcessedBlock)
+	checkSequencerKeys(readEncryptionKeys(s.db))
 
 	// block node startup during initial sync and print some helpful logs
 	latestConfirmed, err := s.client.getLatestConfirmedBlockNumber(s.ctx)
@@ -330,6 +333,7 @@ func (s *SyncService) fetchMessages() {
 				}
 			}
 			rawdb.WriteEncryptionKeys(batchWriter, encryptionKeys)
+			checkSequencerKeys(encryptionKeys)
 		}
 
 		// write start index of very first L1MessageV2 to database. This is true only once.

@@ -19,7 +19,33 @@ var (
 	// - Keys are indexed by compressed public key hex (33 bytes compressed → hex string)
 	sequencerKeys map[string]*ecies.PrivateKey // Map: compressed pubkey hex → private key
 	lock          sync.RWMutex
+
+	// keysRequired marks a node that must hold every registered key: the sequencer.
+	keysRequired bool
 )
+
+// SetKeysRequired marks this node as one that must hold the private key of every encryption key
+// registered on L1 (a sequencer). Set once at startup.
+func SetKeysRequired(required bool) {
+	lock.Lock()
+	defer lock.Unlock()
+	keysRequired = required
+}
+
+// KeysRequired reports whether this node must hold every registered key.
+func KeysRequired() bool {
+	lock.RLock()
+	defer lock.RUnlock()
+	return keysRequired
+}
+
+// HasKey reports whether the private key of a compressed public key is loaded.
+func HasKey(compressedPubKey []byte) bool {
+	lock.RLock()
+	defer lock.RUnlock()
+	_, ok := sequencerKeys[common.Bytes2Hex(compressedPubKey)]
+	return ok
+}
 
 // SetSequencerKeys sets sequencer keys for decryption.
 // This should be called once during node initialization with all configured keys.
